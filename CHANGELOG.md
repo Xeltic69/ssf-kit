@@ -3,6 +3,34 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow SemVer.
 
+## [0.5.0] - 2026-12-10
+
+Interop testing from the command line, and machine-readable output.
+
+### Added
+- `ssf push <SET|file|-> <ENDPOINT>`: deliver a SET to a push endpoint (RFC 8935). Exit 0 on
+  HTTP 202, 1 when the receiver rejects the SET (400 with an RFC 8935 error, printed), 2 for other
+  HTTP statuses and network errors. Uses the strict endpoint policy unless `--allow-local`.
+- `ssf listen`: local push endpoint that verifies incoming SETs (`--iss`, `--aud`, `--jwks` /
+  `--key` / `--hs256-secret`, optional `--authorization`) and prints one JSON line per accepted or
+  rejected SET; `--count N` exits after N accepted SETs, `--addr 127.0.0.1:0` picks a free port.
+- `ssf poll <ENDPOINT>`: fetch SETs from a poll endpoint (RFC 8936), verify them and print one JSON
+  line per SET. `--ack` acknowledges verified SETs and reports rejected ones as `setErrs` in one
+  acknowledge-only request (RFC 8936 Section 2.4.2); `--max-events`, `--wait` (long poll).
+- `ssf decode --json` and `ssf verify --json`: one JSON object (`valid`, `error`, `header`,
+  `claims`, `problems`, `notes`) instead of text.
+- Library: `SetReceiver::with_rejection_sink` and `delivery::RejectedSet`. Every rejection (failed
+  verification or `state` check, wrong `Content-Type`, non-UTF-8 body, wrong `Authorization` in
+  `axum::receiver_router`, poll member name that is not the SET's `jti`) is sent to the channel with
+  the SET's `jti` (when decodable) and the error the transmitter gets, so receivers can log why
+  SETs are refused.
+- Tests: `tests/cli_delivery.rs` (listen/push between real processes, poll against a recording
+  endpoint), `--json` output test, rejection-sink unit test.
+
+### Changed
+- The `cli` feature (on by default) now also enables `axum`, for `ssf listen`. Library users who
+  keep default features compile axum too; set `default-features = false` to avoid it.
+
 ## [0.4.0] - 2026-12-10
 
 Robustness release: hostile peers and malformed input.

@@ -8,10 +8,13 @@ use std::sync::OnceLock;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use ssf_kit::config::ValidationOptions;
+use ssf_kit::delivery::poll::{PollClient, PollingReceiver};
+use ssf_kit::delivery::push::PushClient;
+use ssf_kit::delivery::{EndpointPolicy, PushError, SetErrorResponse, SetReceiver};
 use ssf_kit::event::uri;
 use ssf_kit::jsonwebtoken::jwk::JwkSet;
 use ssf_kit::set::{SetBuilder, SetSigner, SetVerifier, decode_unverified};
-use ssf_kit::{Algorithm, SecEvent, SubjectId};
+use ssf_kit::{Algorithm, SecEvent, SubjectId, VerifiedSet};
 
 #[derive(Parser)]
 #[command(
@@ -32,6 +35,9 @@ enum Cmd {
     Decode {
         /// The SET: literal token, a file path, or `-` for stdin.
         token: String,
+        /// Print one JSON object (valid, header, claims, problems, notes) instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Verify a SET's signature and SSF claims (typ, iss, aud, iat, jti, events, sub_id, no sub/exp).
     Verify {
@@ -51,6 +57,9 @@ enum Cmd {
         /// Require the `txn` claim.
         #[arg(long)]
         require_txn: bool,
+        /// Print one JSON object (valid, error, header, claims, problems, notes) instead of text.
+        #[arg(long)]
+        json: bool,
     },
     /// Generate and sign a test SET.
     Generate {
@@ -100,8 +109,81 @@ enum Cmd {
         /// JWKS file path or https URL (e.g. a transmitter's jwks_uri).
         source: String,
     },
+    /// Deliver a SET to a push endpoint (RFC 8935), e.g. to test a receiver.
+    ///
+    /// Exit status 0 = accepted (HTTP 202), 1 = rejected by the receiver (HTTP 400 with
+    /// an RFC 8935 error), 2 = any other HTTP status, network error or blocked endpoint.
+    Push {
+        /// The SET: literal token, a file path, or `-` for stdin (e.g. piped from `ssf generate`).
+        token: String,
+        /// Push endpoint URL (the stream's `delivery.endpoint_url`).
+        endpoint: String,
+        /// Full `Authorization` header value, e.g. "Bearer abc" (the stream's
+        /// `delivery.authorization_header`).
+        #[arg(long)]
+        authorization: Option<String>,
+        /// Allow http:// and loopback/private addresses (local development only).
+        #[arg(long)]
+        allow_local: bool,
+    },
+    /// Fetch SETs from a poll endpoint (RFC 8936), verify them and print one JSON line per SET.
+    ///
+    /// Without --ack nothing is acknowledged, so the transmitter delivers the same SETs
+    /// again (a safe look). With --ack, verified SETs are acknowledged and rejected ones
+    /// reported as `setErrs` in one acknowledge-only request (RFC 8936 2.4.2).
+    /// Exit status 0 = all SETs verified, 1 = at least one rejected, 2 = HTTP or network error.
+    Poll {
+        /// Poll endpoint URL (the stream's `delivery.endpoint_url`).
+        endpoint: String,
+        #[command(flatten)]
+        verify: ReceiveArgs,
+        /// Full `Authorization` header value for the transmitter, e.g. "Bearer abc".
+        #[arg(long)]
+        authorization: Option<String>,
+        /// `maxEvents`: return at most this many SETs.
+        #[arg(long)]
+        max_events: Option<u32>,
+        /// Long poll: wait until SETs are available (default: return immediately).
+        #[arg(long)]
+        wait: bool,
+        /// Acknowledge verified SETs and report rejected ones (`setErrs`) afterwards.
+        #[arg(long)]
+        ack: bool,
+    },
+    /// Run a local push endpoint (RFC 8935) that verifies incoming SETs and prints one JSON
+    /// line per accepted or rejected SET, e.g. to test a transmitter.
+    Listen {
+        #[command(flatten)]
+        verify: ReceiveArgs,
+        /// Address to bind (use 127.0.0.1:0 for a free port; the bound address is printed to stderr).
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        addr: std::net::SocketAddr,
+        /// URL path of the push endpoint.
+        #[arg(long, default_value = "/events")]
+        path: String,
+        /// Require exactly this `Authorization` header value (the stream's
+        /// `delivery.authorization_header`); others get 400 `authentication_failed`.
+        #[arg(long)]
+        authorization: Option<String>,
+        /// Exit (status 0) after this many accepted SETs. Default: run until Ctrl-C.
+        #[arg(long)]
+        count: Option<u64>,
+    },
     /// List the event types this tool knows.
     Events,
+}
+
+/// SET verification settings for `poll` and `listen`.
+#[derive(Args)]
+struct ReceiveArgs {
+    /// Expected issuer (the transmitter's `issuer`).
+    #[arg(long)]
+    iss: String,
+    /// Accepted audience value (repeatable). Without it the audience is not checked.
+    #[arg(long)]
+    aud: Vec<String>,
+    #[command(flatten)]
+    key: VerifyKeyArgs,
 }
 
 #[derive(Args)]
@@ -262,6 +344,17 @@ fn summarize(claims: &Value) -> Vec<String> {
     notes
 }
 
+/// Split `summarize` output into problems (prefix removed) and other notes.
+fn split_notes(lines: Vec<String>) -> (Vec<String>, Vec<String>) {
+    let (problems, notes): (Vec<String>, Vec<String>) =
+        lines.into_iter().partition(|l| l.starts_with("problem: "));
+    let problems = problems
+        .into_iter()
+        .map(|l| l.trim_start_matches("problem: ").to_string())
+        .collect();
+    (problems, notes)
+}
+
 async fn load_jwks(src: &str) -> Result<JwkSet, String> {
     if src.starts_with("https://") || src.starts_with("http://") {
         ssf_kit::client::fetch_jwks(src).await.map_err(|e| e.to_string())
@@ -271,14 +364,178 @@ async fn load_jwks(src: &str) -> Result<JwkSet, String> {
     }
 }
 
+/// Verifier for `iss` with optional audience values and one key source.
+async fn build_verifier(iss: String, aud: Vec<String>, key: VerifyKeyArgs) -> Result<SetVerifier, String> {
+    let mut v = SetVerifier::new(iss);
+    if !aud.is_empty() {
+        v = v.with_audience(aud);
+    }
+    if let Some(src) = key.jwks {
+        v.with_jwks(&load_jwks(&src).await?).map_err(|e| e.to_string())
+    } else if let Some(path) = key.key {
+        let pem = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        v.with_pem(parse_alg(&key.alg)?, &pem, None)
+            .map_err(|e| e.to_string())
+    } else if let Some(secret) = key.hs256_secret {
+        v.with_hs256(secret.as_bytes()).map_err(|e| e.to_string())
+    } else {
+        Err("one of --jwks, --key or --hs256-secret is required".into())
+    }
+}
+
+/// JSON line for an accepted SET (`poll`, `listen`).
+fn accepted_line(set: &VerifiedSet) -> String {
+    json!({
+        "status": "accepted",
+        "jti": set.jti(),
+        "claims": set.claims,
+        "token": set.token,
+    })
+    .to_string()
+}
+
+/// JSON line for a rejected SET or push request (`poll`, `listen`).
+fn rejected_line(jti: Option<&str>, err: &SetErrorResponse) -> String {
+    json!({
+        "status": "rejected",
+        "jti": jti,
+        "err": err.err,
+        "description": err.description,
+    })
+    .to_string()
+}
+
+async fn push(
+    token: &str,
+    endpoint: &str,
+    authorization: Option<&str>,
+    allow_local: bool,
+) -> Result<bool, String> {
+    let token = read_token(token)?;
+    let client = if allow_local {
+        PushClient::with_policy(EndpointPolicy::allow_local_development())
+    } else {
+        PushClient::new()
+    };
+    match client.push(endpoint, authorization, &token).await {
+        Ok(()) => {
+            out!("ACCEPTED (HTTP 202)");
+            Ok(true)
+        }
+        Err(PushError::Rejected(e)) => {
+            out!("REJECTED: {} ({})", e.err, e.description);
+            Ok(false)
+        }
+        Err(e @ PushError::Blocked(_)) => {
+            Err(format!("{e} (use --allow-local for http:// or local addresses)"))
+        }
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+async fn poll(
+    endpoint: String,
+    verify: ReceiveArgs,
+    authorization: Option<String>,
+    max_events: Option<u32>,
+    wait: bool,
+    ack: bool,
+) -> Result<bool, String> {
+    let verifier = build_verifier(verify.iss, verify.aud, verify.key).await?;
+    let (tx, mut rejections) = tokio::sync::mpsc::unbounded_channel();
+    let receiver = SetReceiver::new(verifier).with_rejection_sink(tx);
+    let mut pr = PollingReceiver::new(PollClient::new(endpoint, authorization), receiver);
+    let batch = pr
+        .poll(max_events, !wait)
+        .await
+        .map_err(|e| format!("poll: {e}"))?;
+    for set in &batch.sets {
+        out!("{}", accepted_line(set));
+    }
+    // The rejection sink carries the same errors as `batch.rejected`, in arrival order.
+    while let Ok(r) = rejections.try_recv() {
+        out!("{}", rejected_line(r.jti.as_deref(), &r.error));
+    }
+    let acked = if ack {
+        pr.flush_acks().await.map_err(|e| format!("acknowledging: {e}"))?;
+        "yes"
+    } else {
+        "no (use --ack)"
+    };
+    eprintln!(
+        "{} accepted, {} rejected, moreAvailable={}, acknowledged: {acked}",
+        batch.sets.len(),
+        batch.rejected.len(),
+        batch.more_available
+    );
+    Ok(batch.rejected.is_empty())
+}
+
+async fn listen(
+    verify: ReceiveArgs,
+    addr: std::net::SocketAddr,
+    path: String,
+    authorization: Option<String>,
+    count: Option<u64>,
+) -> Result<bool, String> {
+    if !path.starts_with('/') {
+        return Err("--path must start with /".into());
+    }
+    let verifier = build_verifier(verify.iss, verify.aud, verify.key).await?;
+    let (acc_tx, mut accepted) = tokio::sync::mpsc::unbounded_channel();
+    let (rej_tx, mut rejected) = tokio::sync::mpsc::unbounded_channel();
+    let receiver = SetReceiver::new(verifier)
+        .with_sink(acc_tx)
+        .with_rejection_sink(rej_tx);
+    let app = ssf_kit::axum::receiver_router(&path, std::sync::Arc::new(receiver), authorization);
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|e| format!("binding {addr}: {e}"))?;
+    let bound = listener.local_addr().map_err(|e| e.to_string())?;
+    eprintln!("listening on http://{bound}{path} (Ctrl-C to stop)");
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                let _ = stop_rx.await;
+            })
+            .await
+    });
+    let mut seen = 0u64;
+    loop {
+        if count.is_some_and(|c| seen >= c) {
+            break;
+        }
+        tokio::select! {
+            Some(set) = accepted.recv() => {
+                out!("{}", accepted_line(&set));
+                seen += 1;
+            }
+            Some(r) = rejected.recv() => out!("{}", rejected_line(r.jti.as_deref(), &r.error)),
+            _ = tokio::signal::ctrl_c() => break,
+        }
+        if STDOUT_ERROR.get().is_some() {
+            break;
+        }
+    }
+    let _ = stop_tx.send(());
+    match server.await {
+        Ok(Ok(())) => Ok(true),
+        Ok(Err(e)) => Err(format!("server: {e}")),
+        Err(e) => Err(format!("server task: {e}")),
+    }
+}
+
 async fn run(cli: Cli) -> Result<bool, String> {
     match cli.cmd {
-        Cmd::Decode { token } => {
+        Cmd::Decode { token, json } => {
             let token = read_token(&token)?;
             let (header, claims) = decode_unverified(&token).map_err(|e| e.to_string())?;
-            out!("header:\n{}", pretty(&header));
-            out!("claims:\n{}", pretty(&claims));
-            out!("signature: NOT verified (use `ssf verify`)");
+            if !json {
+                out!("header:\n{}", pretty(&header));
+                out!("claims:\n{}", pretty(&claims));
+                out!("signature: NOT verified (use `ssf verify`)");
+            }
             let mut notes = summarize(&claims);
             let typ = header.typ.as_deref().map(str::to_ascii_lowercase);
             if !matches!(
@@ -295,8 +552,23 @@ async fn run(cli: Cli) -> Result<bool, String> {
             }
             // Exit non-zero when any structural problem was reported.
             let bad = notes.iter().any(|n| n.starts_with("problem"));
-            for n in notes {
-                out!("{n}");
+            if json {
+                let (problems, notes) = split_notes(notes);
+                out!(
+                    "{}",
+                    pretty(&json!({
+                        "valid": !bad,
+                        "signature_verified": false,
+                        "header": header,
+                        "claims": claims,
+                        "problems": problems,
+                        "notes": notes,
+                    }))
+                );
+            } else {
+                for n in notes {
+                    out!("{n}");
+                }
             }
             Ok(!bad)
         }
@@ -307,25 +579,43 @@ async fn run(cli: Cli) -> Result<bool, String> {
             key,
             max_age,
             require_txn,
+            json,
         } => {
             let token = read_token(&token)?;
-            let mut v = SetVerifier::new(iss);
-            if !aud.is_empty() {
-                v = v.with_audience(aud);
-            }
+            let mut v = build_verifier(iss, aud, key).await?;
             v.max_age = max_age.map(|m| i64::try_from(m).unwrap_or(i64::MAX));
             v.require_txn = require_txn;
-            v = if let Some(src) = key.jwks {
-                v.with_jwks(&load_jwks(&src).await?).map_err(|e| e.to_string())?
-            } else if let Some(path) = key.key {
-                let pem = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                v.with_pem(parse_alg(&key.alg)?, &pem, None)
-                    .map_err(|e| e.to_string())?
-            } else if let Some(secret) = key.hs256_secret {
-                v.with_hs256(secret.as_bytes()).map_err(|e| e.to_string())?
-            } else {
-                return Err("one of --jwks, --key or --hs256-secret is required".into());
-            };
+            if json {
+                let result = v.verify(&token);
+                let doc = match &result {
+                    Ok(set) => {
+                        let claims = serde_json::to_value(&set.claims).unwrap_or_default();
+                        let (problems, notes) = split_notes(summarize(&claims));
+                        json!({
+                            "valid": true,
+                            "error": null,
+                            "header": set.header,
+                            "claims": claims,
+                            "problems": problems,
+                            "notes": notes,
+                        })
+                    }
+                    Err(e) => {
+                        // Unverified header and claims, to help find the cause.
+                        let parts = decode_unverified(&token).ok();
+                        json!({
+                            "valid": false,
+                            "error": { "err": e.error_code(), "description": e.to_string() },
+                            "header": parts.as_ref().map(|p| &p.0),
+                            "claims": parts.as_ref().map(|p| &p.1),
+                            "problems": [],
+                            "notes": [],
+                        })
+                    }
+                };
+                out!("{}", pretty(&doc));
+                return Ok(result.is_ok());
+            }
             match v.verify(&token) {
                 Ok(set) => {
                     out!("VALID");
@@ -487,6 +777,27 @@ async fn run(cli: Cli) -> Result<bool, String> {
             );
             Ok(usable > 0)
         }
+        Cmd::Push {
+            token,
+            endpoint,
+            authorization,
+            allow_local,
+        } => push(&token, &endpoint, authorization.as_deref(), allow_local).await,
+        Cmd::Poll {
+            endpoint,
+            verify,
+            authorization,
+            max_events,
+            wait,
+            ack,
+        } => poll(endpoint, verify, authorization, max_events, wait, ack).await,
+        Cmd::Listen {
+            verify,
+            addr,
+            path,
+            authorization,
+            count,
+        } => listen(verify, addr, path, authorization, count).await,
         Cmd::Events => {
             for u in uri::ALL {
                 out!("{u}");

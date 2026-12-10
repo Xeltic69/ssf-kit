@@ -153,6 +153,7 @@ impl PollingReceiver {
             // acknowledge a different SET than the one received, so reject it before the
             // SET reaches the duplicate cache.
             if let Some(e) = jti_mismatch(&jti, &token) {
+                self.receiver.report_rejection(Some(jti.clone()), &e);
                 batch.rejected.insert(jti.clone(), e.clone());
                 self.pending_errs.insert(jti, e);
                 continue;

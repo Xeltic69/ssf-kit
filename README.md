@@ -12,7 +12,7 @@ events) behind a storage trait; push (RFC 8935) and poll (RFC 8936) delivery for
 receivers; and optional axum routers. Identity providers can use it to *emit* session-revoked,
 credential-change or account-disabled signals; relying parties can use it to *receive and verify* them.
 
-**Status: alpha (v0.1.0).** APIs may change. Not yet run against the OpenID conformance suite.
+**Status: alpha.** APIs may change. Not yet run against the OpenID conformance suite.
 
 ## Why this exists / what exists already
 
@@ -61,8 +61,9 @@ cargo add --git https://github.com/Xeltic69/ssf-kit ssf-kit --features axum
 cargo install --git https://github.com/Xeltic69/ssf-kit ssf-kit
 ```
 
-Features: `client` (default; reqwest-based HTTP clients), `cli` (default; the `ssf` binary),
-`axum` (routers). Library-only users can set `default-features = false`.
+Features: `client` (default; reqwest-based HTTP clients), `cli` (default; the `ssf` binary, which
+also enables `axum` for `ssf listen`), `axum` (routers). Library-only users can set
+`default-features = false`.
 
 ## Quickstart: transmitter
 
@@ -141,6 +142,11 @@ while let Some(set) = rx.recv().await { /* set.claims.event()? -> SecEvent::Sess
 For poll delivery use `ssf_kit::delivery::poll::PollingReceiver`, which acknowledges accepted SETs and
 reports failed ones via `setErrs` on the next request.
 
+To log *why* SETs are refused, add `.with_rejection_sink(tx)` to the `SetReceiver`: every rejection
+(failed verification or `state` check, wrong `Content-Type`, wrong `Authorization` header in
+`receiver_router`, poll member name that is not the SET's `jti`) arrives as a `RejectedSet { jti, error }`
+with the same error the transmitter gets.
+
 Runnable versions: `examples/transmitter.rs` and `examples/receiver.rs`
 (`cargo run --example transmitter --features axum`, then
 `cargo run --example receiver --features axum -- push alice@example.com`).
@@ -154,8 +160,44 @@ ssf generate --iss <ISS> --aud <AUD> --event session-revoked --sub-email a@examp
 ssf config <ISSUER> [--risc] [--json]         fetch /.well-known/ssf-configuration and validate it
 ssf config --file metadata.json [ISSUER]      validate a local document
 ssf jwks <file|url>                           check that a JWKS loads as SET verification keys
+ssf push <SET|file|-> <ENDPOINT> [--authorization V] [--allow-local]     deliver a SET (RFC 8935)
+ssf listen --iss <ISS> (--jwks|--key|--hs256-secret ...) [--addr 127.0.0.1:8080] [--path /events]
+           [--authorization V] [--count N]   local push endpoint, one JSON line per SET
+ssf poll <ENDPOINT> --iss <ISS> (--jwks|...) [--authorization V] [--max-events N] [--wait] [--ack]
+                                              fetch and verify SETs (RFC 8936), one JSON line per SET
 ssf events                                    list known event type URIs
 ```
+
+`decode` and `verify` take `--json` to print one JSON object (`valid`, `error`, `header`, `claims`,
+`problems`, `notes`) for scripts and CI checks.
+
+**Testing a receiver or transmitter.** `push`, `listen` and `poll` exercise the delivery side of a real
+implementation without writing code:
+
+```sh
+# Receiver under test: send it a signed test SET (configure it to trust the keys in jwks.json).
+ssf generate --iss https://tr.example.com --aud https://rp.example.com --sub-email a@example.com \
+    --key key.pem --kid k1 --print-jwks 2>jwks.json \
+  | ssf push - https://rp.example.com/ssf/events --authorization "Bearer push-secret"
+
+# Transmitter under test (push): register http://<host>:8080/events as the stream's endpoint_url.
+ssf listen --addr 0.0.0.0:8080 --iss https://idp.example.com --aud https://rp.example.com \
+    --jwks https://idp.example.com/jwks --authorization "Bearer push-secret"
+
+# Transmitter under test (poll): look at pending SETs, then acknowledge them.
+ssf poll https://idp.example.com/ssf/poll/<stream_id> --iss https://idp.example.com \
+    --jwks https://idp.example.com/jwks --authorization "Bearer rp-token"
+ssf poll ... --ack
+```
+
+Each received SET is one JSON line on stdout, `{"status":"accepted","jti":...,"claims":{...},"token":...}`
+or `{"status":"rejected","jti":...,"err":"invalid_key","description":...}`, so the output can be piped
+into `jq`. `poll` without `--ack` acknowledges nothing (the transmitter will deliver the same SETs again);
+with `--ack` it sends one acknowledge-only request (`maxEvents: 0`, `returnImmediately: true`, RFC 8936
+Section 2.4.2) with `ack` for verified SETs and `setErrs` for rejected ones. `push` uses the same strict
+endpoint policy as the transmitter (https, public addresses only) unless `--allow-local` is given.
+`push` exits 1 when the receiver rejects the SET (HTTP 400 with an RFC 8935 error), `poll` exits 1 when
+any SET was rejected.
 
 Exit codes: 0 valid, 1 invalid (problems on stdout), 2 usage, input or I/O error (one `error:` line
 on stderr). The CLI never panics on malformed input (property-tested: random arguments, garbage
@@ -180,6 +222,11 @@ tokens, non-object payloads, closed stdout pipes). Generate a test key with
   all typed models and random/tampered tokens to the SET verifier: no panics, accepted values round-trip,
   and every single-character change to a signed SET (HS256, RS256 and ES256) is rejected, except changes to
   unused base64url padding bits that leave the decoded token identical.
+* **CLI delivery:** `tests/cli_delivery.rs` runs `ssf listen` and `ssf push` as separate processes
+  (wrong `Authorization`, forged signature, accepted SET, strict policy without `--allow-local`) and
+  `ssf poll --ack` against a recording poll endpoint that returns a valid, a forged and a misnamed
+  SET (checks the exact poll and acknowledge-only request bodies). Manually checked: an ES256 SET from
+  `ssf generate --print-jwks` piped into `ssf push` is accepted by `ssf listen --jwks`.
 * **Public transmitters (fetched 2026-12-10 with `ssf config` / `ssf jwks`):**
 
   | Issuer | Result |

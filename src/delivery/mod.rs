@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Mutex;
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub use policy::EndpointPolicy;
@@ -119,15 +120,27 @@ pub struct PushOutcome {
     pub duplicate: bool,
 }
 
+/// A SET or push request that a [`SetReceiver`] rejected, as sent to the channel given
+/// to [`SetReceiver::with_rejection_sink`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RejectedSet {
+    /// The SET's `jti` when the token could be decoded (unverified, for logging only),
+    /// or the poll response member name for a poll member/`jti` mismatch.
+    pub jti: Option<String>,
+    /// The error reported to the transmitter (RFC 8935 Section 2.3 / RFC 8936 `setErrs`).
+    pub error: SetErrorResponse,
+}
+
 /// Receiver-side SET processing shared by push and poll delivery: SET verification,
 /// SSF verification-event `state` check (SSF 1.0 8.1.4.1), duplicate detection, and
-/// forwarding of accepted SETs to an optional channel.
+/// forwarding of accepted SETs (and, optionally, rejections) to channels.
 #[derive(Debug)]
 pub struct SetReceiver {
     verifier: SetVerifier,
     seen: JtiCache,
     expected_states: Mutex<HashSet<String>>,
     sink: Option<UnboundedSender<VerifiedSet>>,
+    rejections: Option<UnboundedSender<RejectedSet>>,
 }
 
 impl SetReceiver {
@@ -137,6 +150,7 @@ impl SetReceiver {
             seen: JtiCache::new(10_000),
             expected_states: Mutex::new(HashSet::new()),
             sink: None,
+            rejections: None,
         }
     }
 
@@ -144,6 +158,27 @@ impl SetReceiver {
     pub fn with_sink(mut self, sink: UnboundedSender<VerifiedSet>) -> Self {
         self.sink = Some(sink);
         self
+    }
+
+    /// Report every rejection to this channel: SETs that fail verification or the
+    /// verification `state` check, push requests with a wrong `Content-Type`, a
+    /// non-UTF-8 body or (with [`crate::axum::receiver_router`]) a wrong `Authorization`
+    /// header, and poll response members whose name is not the SET's `jti`. Use it to
+    /// log why a transmitter's SETs are not accepted; the transmitter gets the same
+    /// error in the HTTP response or in the next poll's `setErrs`.
+    pub fn with_rejection_sink(mut self, sink: UnboundedSender<RejectedSet>) -> Self {
+        self.rejections = Some(sink);
+        self
+    }
+
+    /// Send a rejection to the rejection sink, if any.
+    pub(crate) fn report_rejection(&self, jti: Option<String>, error: &SetErrorResponse) {
+        if let Some(tx) = &self.rejections {
+            let _ = tx.send(RejectedSet {
+                jti,
+                error: error.clone(),
+            });
+        }
     }
 
     /// The verifier in use.
@@ -162,6 +197,15 @@ impl SetReceiver {
     /// Verify and accept one SET. Returns the SET and whether it is a duplicate,
     /// or the RFC 8935/8936 error to report to the transmitter.
     pub fn accept(&self, token: &str) -> Result<(VerifiedSet, bool), SetErrorResponse> {
+        self.accept_inner(token).inspect_err(|e| {
+            let jti = crate::set::decode_unverified(token)
+                .ok()
+                .and_then(|(_, c)| c.get("jti").and_then(Value::as_str).map(str::to_string));
+            self.report_rejection(jti, e);
+        })
+    }
+
+    fn accept_inner(&self, token: &str) -> Result<(VerifiedSet, bool), SetErrorResponse> {
         let set = self
             .verifier
             .verify(token)
@@ -190,11 +234,14 @@ impl SetReceiver {
 
     /// Handle an RFC 8935 push request. `content_type` is the request `Content-Type`.
     pub fn handle_push(&self, content_type: Option<&str>, body: &[u8]) -> PushOutcome {
-        let reject = |error: SetErrorResponse| PushOutcome {
-            status: 400,
-            error: Some(error),
-            set: None,
-            duplicate: false,
+        let reject = |error: SetErrorResponse| {
+            self.report_rejection(None, &error);
+            PushOutcome {
+                status: 400,
+                error: Some(error),
+                set: None,
+                duplicate: false,
+            }
         };
         let ct_ok = content_type
             .map(|c| {
@@ -224,7 +271,13 @@ impl SetReceiver {
                 set: Some(set),
                 duplicate,
             },
-            Err(e) => reject(e),
+            // Already reported to the rejection sink by `accept`.
+            Err(e) => PushOutcome {
+                status: 400,
+                error: Some(e),
+                set: None,
+                duplicate: false,
+            },
         }
     }
 }
@@ -308,6 +361,40 @@ mod tests {
         assert_eq!(e.err, SetErrorCode::InvalidState);
         r.expect_verification_state("abc");
         assert!(r.accept(&token(&s, &ev("abc"))).is_ok());
+    }
+
+    #[test]
+    fn rejections_are_reported_once_with_jti() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (r, _) = receiver();
+        let r = r.with_rejection_sink(tx);
+        // Signed with the wrong key: decodable, so the jti is reported.
+        let other = SetSigner::hs256(b"other", None).unwrap();
+        let t = token(&other, &SecEvent::session_revoked(None));
+        let jti = crate::set::decode_unverified(&t).unwrap().1["jti"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let o = r.handle_push(Some("application/secevent+jwt"), t.as_bytes());
+        assert_eq!(o.status, 400);
+        let got = rx.try_recv().unwrap();
+        assert_eq!(got.jti.as_deref(), Some(jti.as_str()));
+        assert_eq!(got.error, o.error.unwrap());
+        assert!(rx.try_recv().is_err(), "reported exactly once");
+        // Wrong content type: no token to decode.
+        let o = r.handle_push(Some("text/plain"), t.as_bytes());
+        assert_eq!(o.status, 400);
+        let got = rx.try_recv().unwrap();
+        assert_eq!(got.jti, None);
+        assert_eq!(got.error.err, SetErrorCode::InvalidRequest);
+        // Garbage token through `accept`.
+        assert!(r.accept("not-a-jwt").is_err());
+        assert_eq!(rx.try_recv().unwrap().jti, None);
+        // Accepted SETs are not reported.
+        let (_, s) = receiver();
+        let ok = token(&s, &SecEvent::session_revoked(None));
+        assert!(r.accept(&ok).is_ok());
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

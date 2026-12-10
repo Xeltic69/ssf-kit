@@ -1,6 +1,6 @@
 [package]
 name = "ssf-kit"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 description = "OpenID Shared Signals Framework 1.0, CAEP 1.0 and RISC 1.0 for Rust: typed events, SET signing/verification, transmitter engine, push/poll delivery"
 license = "MIT"
@@ -16,8 +16,8 @@ default = ["client", "cli"]
 client = ["dep:reqwest", "tokio/net"]
 # Ready-made axum routers for transmitter and receiver endpoints.
 axum = ["dep:axum"]
-# The `ssf` command-line tool.
-cli = ["client", "dep:clap", "tokio/rt-multi-thread", "tokio/macros"]
+# The `ssf` command-line tool (`ssf listen` uses the axum push receiver).
+cli = ["client", "axum", "dep:clap", "tokio/rt-multi-thread", "tokio/macros", "tokio/signal"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -65,3 +65,7 @@ required-features = ["axum", "client"]
 [[test]]
 name = "hostile_peers"
 required-features = ["client"]
+
+[[test]]
+name = "cli_delivery"
+required-features = ["cli"]

@@ -233,3 +233,54 @@ proptest! {
         }
     }
 }
+
+/// Exit code and stdout parsed as one JSON document.
+fn ssf_json(args: &[&str]) -> (i32, serde_json::Value) {
+    let o = Command::new(env!("CARGO_BIN_EXE_ssf"))
+        .args(args)
+        .output()
+        .expect("run ssf");
+    let out = String::from_utf8_lossy(&o.stdout);
+    let v = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{args:?}: not JSON ({e}): {out}"));
+    (o.status.code().unwrap_or(-1), v)
+}
+
+#[test]
+fn json_output_for_decode_and_verify() {
+    let t = SetSigner::hs256(b"k", None).unwrap().sign(&claims()).unwrap();
+    let (code, v) = ssf_json(&["decode", &t, "--json"]);
+    assert_eq!(code, 0);
+    assert_eq!(v["valid"], true);
+    assert_eq!(v["signature_verified"], false);
+    assert_eq!(v["header"]["typ"], "secevent+jwt");
+    assert_eq!(v["claims"]["iss"], "https://tr.example.com");
+    assert_eq!(v["problems"], serde_json::json!([]));
+    assert!(
+        v["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().starts_with("event: "))
+    );
+
+    let mut h = Header::new(Algorithm::HS256);
+    h.typ = Some("JWT".into());
+    let bad = encode(&h, &claims(), &EncodingKey::from_secret(b"k").unwrap()).unwrap();
+    let (code, v) = ssf_json(&["decode", &bad, "--json"]);
+    assert_eq!(code, 1);
+    assert_eq!(v["valid"], false);
+    assert!(v["problems"][0].as_str().unwrap().contains("typ header"), "{v}");
+
+    let base = ["verify", t.as_str(), "--iss", "https://tr.example.com", "--json"];
+    let (code, v) = ssf_json(&[&base[..], &["--hs256-secret", "k"]].concat());
+    assert_eq!(code, 0);
+    assert_eq!(v["valid"], true);
+    assert_eq!(v["error"], serde_json::Value::Null);
+    assert_eq!(v["claims"]["txn"], "t");
+    let (code, v) = ssf_json(&[&base[..], &["--hs256-secret", "other"]].concat());
+    assert_eq!(code, 1);
+    assert_eq!(v["valid"], false);
+    assert_eq!(v["error"]["err"], "invalid_key");
+    // Unverified claims are still shown to help find the cause.
+    assert_eq!(v["claims"]["iss"], "https://tr.example.com");
+}

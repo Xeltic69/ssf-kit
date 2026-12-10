@@ -259,10 +259,9 @@ async fn push_endpoint(State(st): State<Arc<RxState>>, h: HeaderMap, body: Bytes
             } else {
                 "Authorization header not accepted"
             };
-            return set_error(SetErrorResponse::new(
-                SetErrorCode::AuthenticationFailed,
-                description,
-            ));
+            let err = SetErrorResponse::new(SetErrorCode::AuthenticationFailed, description);
+            st.receiver.report_rejection(None, &err);
+            return set_error(err);
         }
     }
     let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
