@@ -6,7 +6,7 @@
 
 pub mod store;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -289,6 +289,28 @@ pub struct Transmitter<S: StreamStore> {
     pusher: Option<Arc<dyn SetPusher>>,
     notify: Mutex<HashMap<String, Arc<Notify>>>,
     errors: Mutex<HashMap<String, Vec<(String, SetErrorResponse)>>>,
+    /// Streams whose held SETs are being delivered right now (one pass per stream at a time).
+    flushing: Mutex<HashSet<String>>,
+    /// Maximum number of held SETs per stream (see [`Transmitter::with_max_held`]).
+    max_held: Option<usize>,
+}
+
+/// Held SETs that were delivered (or finally rejected) are removed from the store in batches of
+/// this size, so a retry pass costs O(N / batch) store writes instead of one write per SET.
+const REMOVE_BATCH: usize = 64;
+
+/// Marks a stream as being flushed; unmarks it when dropped (also if the pass is cancelled).
+struct FlushGuard<'a> {
+    set: &'a Mutex<HashSet<String>>,
+    id: String,
+}
+
+impl Drop for FlushGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut s) = self.set.lock() {
+            s.remove(&self.id);
+        }
+    }
 }
 
 impl<S: StreamStore> std::fmt::Debug for Transmitter<S> {
@@ -314,17 +336,36 @@ impl<S: StreamStore> Transmitter<S> {
     ///
     /// If [`TransmitterOptions::validate`] fails (e.g. `inactivity_timeout == Some(0)`).
     pub fn new(opts: TransmitterOptions, store: S, signer: SetSigner) -> Self {
-        if let Err(e) = opts.validate() {
-            panic!("invalid TransmitterOptions: {e}");
+        match Self::try_new(opts, store, signer) {
+            Ok(t) => t,
+            Err(e) => panic!("invalid TransmitterOptions: {e}"),
         }
-        Transmitter {
+    }
+
+    /// Like [`Self::new`], but returns the [`TransmitterOptions::validate`] error instead of
+    /// panicking.
+    pub fn try_new(opts: TransmitterOptions, store: S, signer: SetSigner) -> Result<Self, String> {
+        opts.validate()?;
+        Ok(Transmitter {
             opts,
             store,
             signer,
             pusher: None,
             notify: Mutex::new(HashMap::new()),
             errors: Mutex::new(HashMap::new()),
-        }
+            flushing: Mutex::new(HashSet::new()),
+            max_held: None,
+        })
+    }
+
+    /// Limit the held queue of each stream (SETs held while it is paused plus failed pushes kept
+    /// for a retry) to `max` SETs. When a stream's queue is full, a further SET for it is not
+    /// held: on a paused stream it is reported as failed (transport error "held queue full"),
+    /// and a failed push is reported as failed but not retained. Default: unlimited. The check
+    /// is not atomic with the write, so concurrent publishes can exceed `max` slightly.
+    pub fn with_max_held(mut self, max: usize) -> Self {
+        self.max_held = Some(max);
+        self
     }
 
     /// Set the push transport.
@@ -587,33 +628,43 @@ impl<S: StreamStore> Transmitter<S> {
                 "status must be enabled, paused or disabled",
             ));
         }
-        let mut rec = self.owned(ctx, &req.stream_id).await?;
-        rec.last_activity = now();
-        self.apply_status(rec, req.status.clone(), req.reason.clone())
+        self.owned(ctx, &req.stream_id).await?;
+        self.apply_status(&req.stream_id, req.status.clone(), req.reason.clone(), true)
             .await?;
         Ok(req)
     }
 
+    /// Store a new status. The record is read right before it is written (not passed in), so
+    /// changes made meanwhile, e.g. while a stream-updated event was being pushed, are kept.
+    /// `touch`: also count this as receiver activity.
     async fn apply_status(
         &self,
-        mut rec: StreamRecord,
+        id: &str,
         status: StreamState,
         reason: Option<String>,
+        touch: bool,
     ) -> Result<(), ApiError> {
-        let id = rec.config.stream_id.clone();
+        let mut rec = self.store.get(id).await?.ok_or_else(ApiError::not_found)?;
         rec.status = status.clone();
         rec.reason = reason;
+        if touch {
+            rec.last_activity = now();
+        }
         self.store.update(rec.clone()).await?;
         match status {
-            StreamState::Enabled => {
-                // SETs that were already kept stay kept if this push fails again.
-                for held in self.store.take_held(&id).await? {
-                    self.dispatch(&rec, held.jti, held.token, true).await;
+            StreamState::Enabled if rec.config.delivery.is_poll() => {
+                if !self.store.release_held(id).await?.is_empty() {
+                    self.notifier(id).notify_waiters();
                 }
+            }
+            StreamState::Enabled => {
+                // Kept SETs are removed only once delivered or rejected; on a renewed
+                // retryable failure they all stay kept, in order.
+                self.flush_held(id).await;
             }
             StreamState::Disabled => {
                 // Disabled streams do not hold events.
-                self.store.take_held(&id).await?;
+                self.store.take_held(id).await?;
             }
             _ => {}
         }
@@ -638,7 +689,7 @@ impl<S: StreamStore> Transmitter<S> {
         });
         let mut report = PublishReport::default();
         if status == StreamState::Enabled {
-            self.apply_status(rec, status, reason).await?;
+            self.apply_status(stream_id, status, reason, false).await?;
             let rec = self.store.get(stream_id).await?.ok_or_else(ApiError::not_found)?;
             self.send_stream_event(&rec, &event, &mut report).await?;
         } else {
@@ -650,7 +701,7 @@ impl<S: StreamStore> Transmitter<S> {
             if rec.status == StreamState::Enabled {
                 self.send_stream_event(&rec, &event, &mut report).await?;
             }
-            self.apply_status(rec, status, reason).await?;
+            self.apply_status(stream_id, status, reason, false).await?;
         }
         Ok(report)
     }
@@ -801,20 +852,30 @@ impl<S: StreamStore> Transmitter<S> {
     /// for every enabled push stream, oldest first. Per stream, the first SET that fails
     /// again with a retryable error stops the attempt and it and all later SETs stay kept
     /// in order (also when `retain_failed_pushes` has been turned off since); SETs the
-    /// receiver rejects are dropped (and recorded in [`Self::delivery_errors`]). SETs
-    /// published while older ones are kept are pushed directly, so after an outage the
+    /// receiver rejects are dropped (and recorded in [`Self::delivery_errors`]).
+    ///
+    /// A kept SET is removed from the store only after it was delivered or rejected (in
+    /// batches), so a crash, or dropping this future while a push is in flight, never loses
+    /// kept SETs; it can at worst deliver a few SETs a second time (receivers deduplicate by
+    /// `jti`). A pass that fails at once writes nothing to the store. The stream status is
+    /// checked again before every push, so a pass stops as soon as the receiver pauses,
+    /// disables or deletes the stream (SSF 1.0 8.1.2.1). Only one pass per stream runs at a
+    /// time; a concurrent call skips streams that are already being retried.
+    ///
+    /// SETs published while older ones are kept are pushed directly, so after an outage the
     /// receiver can get SETs out of order. Call this periodically, e.g. from a `tokio::time::interval`.
     pub async fn retry_retained(&self) -> Result<PublishReport, ApiError> {
         let mut report = PublishReport::default();
-        let streams: Vec<StreamRecord> = self
+        let streams: Vec<String> = self
             .store
             .list(None)
             .await?
             .into_iter()
             .filter(|r| r.status == StreamState::Enabled && !r.config.delivery.is_poll())
+            .map(|r| r.config.stream_id)
             .collect();
         let results: Vec<Vec<(String, String, Dispatch)>> = futures_util::stream::iter(streams)
-            .map(|rec| async move { self.retry_stream(&rec).await })
+            .map(|id| async move { self.flush_held(&id).await })
             .buffer_unordered(self.opts.max_concurrent_pushes.max(1))
             .collect()
             .await;
@@ -824,41 +885,64 @@ impl<S: StreamStore> Transmitter<S> {
         Ok(report)
     }
 
-    async fn retry_stream(&self, rec: &StreamRecord) -> Vec<(String, String, Dispatch)> {
-        let id = rec.config.stream_id.clone();
+    /// Push the held SETs of an enabled push stream, oldest first, removing each from the store
+    /// only after it was delivered or rejected. Stops at the first retryable failure, and as soon
+    /// as the stream is no longer enabled.
+    async fn flush_held(&self, stream_id: &str) -> Vec<(String, String, Dispatch)> {
+        let id = stream_id.to_string();
         let mut out = Vec::new();
-        let held = match self.store.take_held(&id).await {
+        let store_failure = |e: StoreError| Dispatch::Failed(PushError::Transport(e.to_string()), false);
+        if !self.flushing.lock().expect("flush set").insert(id.clone()) {
+            return out; // another pass is delivering this stream's held SETs
+        }
+        let _guard = FlushGuard {
+            set: &self.flushing,
+            id: id.clone(),
+        };
+        let held = match self.store.peek_held(&id).await {
             Ok(h) => h,
             Err(e) => {
-                out.push((
-                    id,
-                    String::new(),
-                    Dispatch::Failed(PushError::Transport(e.to_string()), false),
-                ));
+                out.push((id, String::new(), store_failure(e)));
                 return out;
             }
         };
-        let mut rest = held.into_iter();
-        while let Some(set) = rest.next() {
-            let jti = set.jti.clone();
-            // Already-kept SETs stay kept on a retryable failure, whatever
-            // `retain_failed_pushes` says now.
-            let d = self.dispatch(rec, set.jti, set.token, true).await;
-            let stop = matches!(&d, Dispatch::Failed(e, _) if e.is_retryable());
-            out.push((id.clone(), jti, d));
-            if stop {
-                // The receiver is still unreachable: keep the remaining SETs in order.
-                for later in rest.by_ref() {
-                    let jti = later.jti.clone();
-                    if let Err(e) = self.store.hold(&id, later).await {
-                        out.push((
-                            id.clone(),
-                            jti,
-                            Dispatch::Failed(PushError::Transport(e.to_string()), false),
-                        ));
-                    }
+        let mut done: Vec<String> = Vec::new();
+        for set in held {
+            // Re-read the stream before every push: the receiver may have paused, disabled or
+            // deleted it during this pass (SSF 1.0 8.1.2.1: no transmission while paused).
+            let rec = match self.store.get(&id).await {
+                Ok(Some(r)) if r.status == StreamState::Enabled && !r.config.delivery.is_poll() => r,
+                Ok(_) => break,
+                Err(e) => {
+                    out.push((id.clone(), set.jti, store_failure(e)));
+                    break;
+                }
+            };
+            match self.push_now(&rec, &set.jti, &set.token).await {
+                Ok(()) => {
+                    done.push(set.jti.clone());
+                    out.push((id.clone(), set.jti, Dispatch::Pushed));
+                }
+                Err(e) if e.is_retryable() => {
+                    // Still unreachable: this SET and all later ones stay kept, in order.
+                    out.push((id.clone(), set.jti, Dispatch::Failed(e, true)));
+                    break;
+                }
+                Err(e) => {
+                    done.push(set.jti.clone());
+                    out.push((id.clone(), set.jti, Dispatch::Failed(e, false)));
                 }
             }
+            if done.len() >= REMOVE_BATCH {
+                if let Err(e) = self.store.remove_held(&id, &done).await {
+                    out.push((id.clone(), String::new(), store_failure(e)));
+                    return out;
+                }
+                done.clear();
+            }
+        }
+        if let Err(e) = self.store.remove_held(&id, &done).await {
+            out.push((id, String::new(), store_failure(e)));
         }
         out
     }
@@ -880,7 +964,12 @@ impl<S: StreamStore> Transmitter<S> {
     /// already paused (for `Pause`) or disabled (for `Pause`/`Disable`) are left alone.
     pub async fn expire_inactive_at(&self, now: i64) -> Result<InactivityReport, ApiError> {
         let mut report = InactivityReport::default();
-        for rec in self.store.list(None).await? {
+        for listed in self.store.list(None).await? {
+            // Decide from the current record, not the list snapshot: receiver activity while
+            // earlier streams were handled (e.g. during their event pushes) must count.
+            let Some(rec) = self.store.get(&listed.config.stream_id).await? else {
+                continue;
+            };
             let Some(timeout) = rec.config.inactivity_timeout else {
                 continue;
             };
@@ -929,6 +1018,14 @@ impl<S: StreamStore> Transmitter<S> {
             .clone()
     }
 
+    /// Whether the stream's held queue is below the [`Self::with_max_held`] limit.
+    async fn may_hold(&self, stream_id: &str) -> Result<bool, StoreError> {
+        match self.max_held {
+            None => Ok(true),
+            Some(max) => Ok(self.store.held_len(stream_id).await? < max),
+        }
+    }
+
     /// Deliver one SET according to the stream's status and delivery method. `retain`: keep
     /// it in the held queue if a push fails with a retryable error.
     async fn dispatch(&self, rec: &StreamRecord, jti: String, token: String, retain: bool) -> Dispatch {
@@ -938,52 +1035,56 @@ impl<S: StreamStore> Transmitter<S> {
             token,
             delivered_at: None,
         };
+        let transport = |m: String| Dispatch::Failed(PushError::Transport(m), false);
         match rec.status {
             StreamState::Disabled => Dispatch::Dropped,
-            StreamState::Paused => match self.store.hold(id, queued).await {
-                Ok(()) => Dispatch::Held,
-                Err(e) => Dispatch::Failed(PushError::Transport(e.to_string()), false),
+            StreamState::Paused => match self.may_hold(id).await {
+                Ok(false) => transport("held queue full".into()),
+                Ok(true) => match self.store.hold(id, queued).await {
+                    Ok(()) => Dispatch::Held,
+                    Err(e) => transport(e.to_string()),
+                },
+                Err(e) => transport(e.to_string()),
             },
             _ if rec.config.delivery.is_poll() => match self.store.enqueue(id, queued).await {
                 Ok(()) => {
                     self.notifier(id).notify_waiters();
                     Dispatch::Queued
                 }
-                Err(e) => Dispatch::Failed(PushError::Transport(e.to_string()), false),
+                Err(e) => transport(e.to_string()),
             },
-            _ => {
-                let Some(pusher) = &self.pusher else {
-                    return Dispatch::Failed(
-                        PushError::Transport("no push transport configured".into()),
-                        false,
-                    );
-                };
-                let Some(ep) = rec.config.delivery.endpoint_url.as_deref() else {
-                    return Dispatch::Failed(
-                        PushError::Transport("stream has no endpoint_url".into()),
-                        false,
-                    );
-                };
-                match pusher
-                    .push(
-                        ep,
-                        rec.config.delivery.authorization_header.as_deref(),
-                        &queued.token,
-                    )
-                    .await
-                {
-                    Ok(()) => Dispatch::Pushed,
-                    Err(e) => {
-                        if let PushError::Rejected(r) = &e {
-                            self.record_error(id, &queued.jti, r.clone());
-                        }
-                        let retained =
-                            retain && e.is_retryable() && self.store.hold(id, queued).await.is_ok();
-                        Dispatch::Failed(e, retained)
-                    }
+            _ => match self.push_now(rec, &queued.jti, &queued.token).await {
+                Ok(()) => Dispatch::Pushed,
+                Err(e) => {
+                    // A stream that cannot be pushed to at all (no transport or endpoint) is a
+                    // configuration problem, not an outage: nothing is kept for it.
+                    let configured = self.pusher.is_some() && rec.config.delivery.endpoint_url.is_some();
+                    let retained = retain
+                        && configured
+                        && e.is_retryable()
+                        && matches!(self.may_hold(id).await, Ok(true))
+                        && self.store.hold(id, queued).await.is_ok();
+                    Dispatch::Failed(e, retained)
                 }
-            }
+            },
         }
+    }
+
+    /// Push one SET to the stream's endpoint; a rejection is recorded in the error log.
+    async fn push_now(&self, rec: &StreamRecord, jti: &str, token: &str) -> Result<(), PushError> {
+        let Some(pusher) = &self.pusher else {
+            return Err(PushError::Transport("no push transport configured".into()));
+        };
+        let Some(ep) = rec.config.delivery.endpoint_url.as_deref() else {
+            return Err(PushError::Transport("stream has no endpoint_url".into()));
+        };
+        let r = pusher
+            .push(ep, rec.config.delivery.authorization_header.as_deref(), token)
+            .await;
+        if let Err(PushError::Rejected(e)) = &r {
+            self.record_error(&rec.config.stream_id, jti, e.clone());
+        }
+        r
     }
 
     fn record_error(&self, stream_id: &str, jti: &str, err: SetErrorResponse) {

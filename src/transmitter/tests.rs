@@ -658,6 +658,8 @@ async fn streams_without_inactivity_timeout_never_expire() {
 struct FlakyPusher {
     down: std::sync::atomic::AtomicBool,
     sent: StdMutex<Vec<String>>,
+    /// Milliseconds every push takes.
+    delay_ms: std::sync::atomic::AtomicU64,
 }
 
 impl SetPusher for FlakyPusher {
@@ -668,6 +670,10 @@ impl SetPusher for FlakyPusher {
         set: &'a str,
     ) -> BoxFuture<'a, Result<(), PushError>> {
         Box::pin(async move {
+            let delay = self.delay_ms.load(std::sync::atomic::Ordering::SeqCst);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+            }
             if self.down.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(PushError::Http(503));
             }
@@ -932,4 +938,222 @@ async fn deleting_a_stream_wakes_pending_long_polls_with_404() {
         assert_eq!(polled.unwrap_err().status, 404);
         assert!(start.elapsed() < Duration::from_secs(2), "woken, not timed out");
     }
+}
+
+async fn hold_tokens(t: &Transmitter<MemoryStore>, stream_id: &str, n: usize) -> Vec<String> {
+    let mut jtis = Vec::new();
+    for i in 0..n {
+        let jti = format!("j{i}");
+        t.store()
+            .hold(
+                stream_id,
+                QueuedSet {
+                    jti: jti.clone(),
+                    token: format!("tok-{jti}"),
+                    delivered_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        jtis.push(jti);
+    }
+    jtis
+}
+
+async fn held_jtis(t: &Transmitter<MemoryStore>, stream_id: &str) -> Vec<String> {
+    t.store()
+        .peek_held(stream_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.jti)
+        .collect()
+}
+
+/// Regression (0.3.1): a retry pass used the record read when it started and kept pushing after
+/// the receiver had paused the stream (SSF 1.0 8.1.2.1).
+#[tokio::test]
+async fn retry_stops_when_the_receiver_pauses_the_stream() {
+    let p = Arc::new(FlakyPusher::default());
+    p.delay_ms.store(100, std::sync::atomic::Ordering::SeqCst);
+    let t = flaky_engine(p.clone(), true);
+    let c = t
+        .create_stream(&ctx("a"), push_req(&[uri::SESSION_REVOKED]))
+        .await
+        .unwrap();
+    let jtis = hold_tokens(&t, &c.stream_id, 5).await;
+    let pause = StreamStatus {
+        stream_id: c.stream_id.clone(),
+        status: StreamState::Paused,
+        reason: None,
+    };
+    let (r, ()) = tokio::join!(t.retry_retained(), async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        t.update_status(&ctx("a"), pause).await.unwrap();
+    });
+    let r = r.unwrap();
+    assert_eq!(
+        r.pushed.len(),
+        2,
+        "the push in flight finishes, then the pass stops"
+    );
+    assert_eq!(held_jtis(&t, &c.stream_id).await, jtis[2..].to_vec());
+}
+
+/// Regression (0.3.1): a publish that failed during a retry pass was kept before the pass wrote
+/// back the older SETs, reversing their order.
+#[tokio::test]
+async fn failure_during_a_retry_pass_keeps_the_queue_order() {
+    let p = Arc::new(FlakyPusher::default());
+    p.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    p.delay_ms.store(100, std::sync::atomic::Ordering::SeqCst);
+    let t = flaky_engine(p.clone(), true);
+    let c = t
+        .create_stream(&ctx("a"), push_req(&[uri::SESSION_REVOKED]))
+        .await
+        .unwrap();
+    let mut jtis = hold_tokens(&t, &c.stream_id, 2).await;
+    let (r, published) = tokio::join!(t.retry_retained(), async {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        t.publish(&SecEvent::session_revoked(None), &SubjectId::opaque("u"), None)
+            .await
+            .unwrap()
+    });
+    assert_eq!(r.unwrap().failed.len(), 1);
+    jtis.push(published.retained[0].1.clone());
+    assert_eq!(held_jtis(&t, &c.stream_id).await, jtis, "oldest first");
+}
+
+/// Regression (0.3.0): set_status wrote back the record it read before pushing the
+/// stream-updated event, losing receiver changes made during the push.
+#[tokio::test]
+async fn set_status_keeps_changes_made_while_the_event_is_pushed() {
+    let p = Arc::new(FlakyPusher::default());
+    p.delay_ms.store(200, std::sync::atomic::Ordering::SeqCst);
+    let mut o = TransmitterOptions::new(ISS);
+    o.default_subjects = DefaultSubjects::None;
+    let t =
+        Transmitter::new(o, MemoryStore::new(), SetSigner::hs256(b"k", None).unwrap()).with_pusher(p.clone());
+    let c = t
+        .create_stream(&ctx("a"), push_req(&[uri::SESSION_REVOKED]))
+        .await
+        .unwrap();
+    let subject = SubjectId::opaque("added-during-push");
+    let (r, ()) = tokio::join!(t.set_status(&c.stream_id, StreamState::Paused, None), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        t.add_subject(
+            &ctx("a"),
+            AddSubjectRequest {
+                stream_id: c.stream_id.clone(),
+                subject: subject.clone(),
+                verified: None,
+            },
+        )
+        .await
+        .unwrap();
+    });
+    assert_eq!(r.unwrap().pushed.len(), 1);
+    let rec = t.store().get(&c.stream_id).await.unwrap().unwrap();
+    assert_eq!(rec.status, StreamState::Paused);
+    assert!(
+        rec.subjects.contains(&subject),
+        "the concurrent add_subject is kept"
+    );
+}
+
+/// Regression (0.3.0): expire_inactive_at decided from a list() snapshot, so receiver activity
+/// while an earlier stream's stream-updated event was pushed did not stop the pause.
+#[tokio::test]
+async fn expiry_rechecks_activity_before_pausing_each_stream() {
+    let p = Arc::new(FlakyPusher::default());
+    p.delay_ms.store(200, std::sync::atomic::Ordering::SeqCst);
+    let mut o = inactive_opts(InactivityAction::Pause);
+    o.default_subjects = DefaultSubjects::All;
+    let t =
+        Transmitter::new(o, MemoryStore::new(), SetSigner::hs256(b"k", None).unwrap()).with_pusher(p.clone());
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let c = t
+            .create_stream(&ctx("a"), push_req(&[uri::SESSION_REVOKED]))
+            .await
+            .unwrap();
+        ids.push(c.stream_id);
+    }
+    let mut last = 0;
+    for id in &ids {
+        last = backdate(&t, id, 1000).await;
+    }
+    let order: Vec<String> = t
+        .store()
+        .list(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.config.stream_id)
+        .collect();
+    let second = order[1].clone();
+    let now = last + 1000;
+    let (r, ()) = tokio::join!(t.expire_inactive_at(now), async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Receiver activity on the second stream, stamped with the evaluation time.
+        let mut rec = t.store().get(&second).await.unwrap().unwrap();
+        rec.last_activity = now;
+        t.store().update(rec).await.unwrap();
+    });
+    let r = r.unwrap();
+    assert_eq!(r.paused, vec![order[0].clone()]);
+    let rec = t.store().get(&second).await.unwrap().unwrap();
+    assert_eq!(rec.status, StreamState::Enabled);
+}
+
+#[tokio::test]
+async fn held_queue_limit() {
+    let p = Arc::new(FlakyPusher::default());
+    p.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t = flaky_engine(p.clone(), true).with_max_held(2);
+    let c = t
+        .create_stream(&ctx("a"), push_req(&[uri::SESSION_REVOKED]))
+        .await
+        .unwrap();
+    let mut retained = 0;
+    for i in 0..4 {
+        let r = t
+            .publish(
+                &SecEvent::session_revoked(None),
+                &SubjectId::opaque(format!("u{i}")),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.failed.len(), 1);
+        retained += r.retained.len();
+    }
+    assert_eq!(retained, 2);
+    assert_eq!(t.store().held_len(&c.stream_id).await.unwrap(), 2);
+    // A paused stream with a full queue reports further SETs as failed instead of holding them.
+    t.update_status(
+        &ctx("a"),
+        StreamStatus {
+            stream_id: c.stream_id.clone(),
+            status: StreamState::Paused,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    let r = t
+        .publish(&SecEvent::session_revoked(None), &SubjectId::opaque("x"), None)
+        .await
+        .unwrap();
+    assert!(r.held.is_empty());
+    assert_eq!(r.failed.len(), 1);
+    assert_eq!(t.store().held_len(&c.stream_id).await.unwrap(), 2);
+}
+
+#[test]
+fn try_new_returns_the_validation_error() {
+    let mut o = TransmitterOptions::new(ISS);
+    o.inactivity_timeout = Some(0);
+    let r = Transmitter::try_new(o, MemoryStore::new(), SetSigner::hs256(b"k", None).unwrap());
+    assert!(r.unwrap_err().contains("inactivity_timeout"));
 }

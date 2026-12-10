@@ -217,8 +217,10 @@ Where the specs leave room, `ssf-kit` does the following:
     configuration, status read/update, add/remove subject, verification) and, for poll streams, a
     poll; listing all streams without a `stream_id` does not count, nor do transmitter-initiated
     status changes. The stream expires once `now - last_activity >= inactivity_timeout`.
-    `inactivity_timeout = Some(0)` is rejected (`TransmitterOptions::validate`, `Transmitter::new`
-    panics): it would expire every stream on the first check.
+    `inactivity_timeout = Some(0)` is rejected (`TransmitterOptions::validate`; `Transmitter::new`
+    panics, `Transmitter::try_new` returns the error): it would expire every stream on the first check.
+    `expire_inactive` re-reads each stream right before acting on it, so activity while earlier
+    streams were handled counts.
 12. **Retained failed pushes** are kept in the same per-stream queue as SETs held while paused, so
     pausing keeps them, re-enabling delivers them, and disabling drops them (as for held SETs).
     `retain_failed_pushes` only decides whether a *new* failure is kept: SETs already kept stay kept
@@ -226,6 +228,11 @@ Where the specs leave room, `ssf-kit` does the following:
     Stream-updated (status) SETs are never retained: a later status change supersedes them, and
     replaying an old "paused" after the receiver re-enabled the stream would report a stale status
     (SSF 1.0 Section 8.1.2.1 lets a transmitter drop held events that later events make outdated).
+    A kept SET is removed from the store only after it was delivered or rejected (removals are
+    batched), so a crash or a cancelled `retry_retained` never loses kept SETs but can deliver a
+    few of them twice; receivers detect duplicates by `jti` (RFC 8417 Section 2.2). A retry pass
+    re-reads the stream status before every push and stops once the stream is paused, disabled or
+    deleted (SSF 1.0 Section 8.1.2.1).
 13. **Stream-updated events and paused streams:** SSF 1.0 Section 8.1.5 requires the event for a
     change from "enabled" to "paused"/"disabled" (sent before stopping) and for a change to
     "enabled" (sent after re-enabling); Section 8.1.1 says a transmitter that pauses or disables a
@@ -248,10 +255,14 @@ Where the specs leave room, `ssf-kit` does the following:
   and rolled back; the file also contains push credentials, see above). For several instances or
   large queues implement `StreamStore` for a database.
 * `inactivity_timeout` and push retries are enforced only when the application calls
-  `expire_inactive` / `retry_retained` (no built-in background task). Retained failed pushes are
-  not capped per stream; a receiver that stays unreachable accumulates SETs until the stream is
-  disabled, deleted or expired. After an outage, retained SETs can arrive after newer ones
-  (assumption 14).
+  `expire_inactive` / `retry_retained` (no built-in background task). The held queue (paused
+  streams and retained failed pushes) is unlimited by default; a receiver that stays unreachable
+  accumulates SETs until the stream is disabled, deleted or expired. Set a per-stream limit with
+  `Transmitter::with_max_held(n)`; further SETs are then reported as failed and not kept. With
+  `FileStore` every kept SET costs one rewrite of the whole file when it is added (and the file
+  grows with the queue); a retry pass that fails at once writes nothing, and a successful one
+  rewrites the file once per 64 delivered SETs. After an outage, retained SETs can arrive after
+  newer ones (assumption 14).
 * Authentication of management/poll requests is pluggable (`Authenticator`); only a static bearer-token
   implementation is included (no OAuth token introspection).
 * Push delivery runs inside `publish` (concurrently across streams, bounded by

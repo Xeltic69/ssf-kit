@@ -398,3 +398,143 @@ async fn failed_pushes_retained_before_a_restart_are_retried_after_it() {
     let t = engine(&path).with_pusher(up.clone());
     assert!(t.retry_retained().await.unwrap().pushed.is_empty());
 }
+
+/// Push transport whose pushes never finish.
+struct HangingPusher;
+
+impl ssf_kit::transmitter::SetPusher for HangingPusher {
+    fn push<'a>(
+        &'a self,
+        _endpoint: &'a str,
+        _authorization: Option<&'a str>,
+        _set: &'a str,
+    ) -> ssf_kit::transmitter::BoxFuture<'a, Result<(), ssf_kit::delivery::PushError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+fn push_stream_req() -> StreamConfigRequest {
+    StreamConfigRequest {
+        delivery: Some(ssf_kit::stream::Delivery::push(
+            "https://rp.example.com/events",
+            None,
+        )),
+        events_requested: Some(vec![uri::SESSION_REVOKED.into()]),
+        ..Default::default()
+    }
+}
+
+async fn hold_n(store: &FileStore, stream_id: &str, n: usize) -> Vec<String> {
+    let mut jtis = Vec::new();
+    for i in 0..n {
+        let jti = format!("j{i}");
+        store
+            .hold(
+                stream_id,
+                QueuedSet {
+                    jti: jti.clone(),
+                    token: format!("tok-{i}"),
+                    delivered_at: None,
+                },
+            )
+            .await
+            .unwrap();
+        jtis.push(jti);
+    }
+    jtis
+}
+
+/// Regression (0.3.1): retry_stream took the held queue (committing it empty to disk) before
+/// pushing, so a cancelled retry or a crash during a push lost every kept SET.
+#[tokio::test]
+async fn kept_sets_survive_a_cancelled_retry_and_restart() {
+    let dir = TempDir::new("cancelled-retry");
+    let path = dir.path();
+    let t = engine(&path).with_pusher(std::sync::Arc::new(HangingPusher));
+    let c = t.create_stream(&ctx(), push_stream_req()).await.unwrap();
+    let jtis = hold_n(t.store(), &c.stream_id, 3).await;
+    let r = tokio::time::timeout(std::time::Duration::from_millis(300), t.retry_retained()).await;
+    assert!(r.is_err(), "the retry is cancelled while a push is in flight");
+    drop(t);
+    let store = FileStore::open(&path).unwrap();
+    let kept: Vec<String> = store
+        .peek_held(&c.stream_id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.jti)
+        .collect();
+    assert_eq!(kept, jtis, "all kept SETs are still on disk, in order");
+}
+
+/// Regression (0.3.1): every SET written back after a failed retry was a full rewrite of the
+/// file (quadratic cost). A pass that fails at once must not write the file at all, and a
+/// successful pass removes delivered SETs in batches.
+#[tokio::test]
+async fn failed_retry_pass_does_not_rewrite_the_store() {
+    let dir = TempDir::new("retry-cost");
+    let path = dir.path();
+    let pusher = std::sync::Arc::new(SwitchPusher::default());
+    let t = engine(&path).with_pusher(pusher.clone());
+    let c = t.create_stream(&ctx(), push_stream_req()).await.unwrap();
+    hold_n(t.store(), &c.stream_id, 300).await;
+    let before = std::fs::read(&path).unwrap();
+    let start = std::time::Instant::now();
+    let r = t.retry_retained().await.unwrap();
+    assert_eq!((r.failed.len(), r.retained.len(), r.pushed.len()), (1, 1, 0));
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
+    assert_eq!(std::fs::read(&path).unwrap(), before, "nothing was written");
+    assert_eq!(t.store().held_len(&c.stream_id).await.unwrap(), 300);
+
+    pusher.up.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = t.retry_retained().await.unwrap();
+    assert_eq!(r.pushed.len(), 300);
+    drop(t);
+    assert_eq!(
+        FileStore::open(&path)
+            .unwrap()
+            .held_len(&c.stream_id)
+            .await
+            .unwrap(),
+        0,
+        "delivered SETs are removed from the file"
+    );
+}
+
+/// Enabling a paused poll stream moves its held SETs to the poll queue in one change, and they
+/// survive a restart.
+#[tokio::test]
+async fn re_enabled_poll_stream_moves_held_sets_to_the_queue() {
+    let dir = TempDir::new("release-held");
+    let path = dir.path();
+    let t = engine(&path);
+    let c = t
+        .create_stream(&ctx(), StreamConfigRequest::default())
+        .await
+        .unwrap();
+    let jtis = hold_n(t.store(), &c.stream_id, 3).await;
+    let status = |s| ssf_kit::stream::StreamStatus {
+        stream_id: c.stream_id.clone(),
+        status: s,
+        reason: None,
+    };
+    t.update_status(&ctx(), status(ssf_kit::event::StreamState::Enabled))
+        .await
+        .unwrap();
+    drop(t);
+    let t = engine(&path);
+    assert_eq!(t.store().held_len(&c.stream_id).await.unwrap(), 0);
+    let r = t
+        .poll(
+            &ctx(),
+            &c.stream_id,
+            PollRequest {
+                return_immediately: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let got: Vec<String> = r.sets.keys().cloned().collect();
+    assert_eq!(got, jtis);
+}

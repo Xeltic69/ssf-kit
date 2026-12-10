@@ -3,6 +3,40 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow SemVer.
 
+## [0.3.2] - 2026-12-10
+
+### Fixed
+- `retry_retained` and re-enabling a stream no longer take the held queue out of the store before
+  pushing. With `FileStore` the empty queue was written to disk first, so a crash, or a cancelled or
+  timed-out `retry_retained` future, lost every kept SET. Kept SETs are now removed only after they were
+  delivered or rejected (a crash can at worst deliver a few SETs twice).
+- A `retry_retained` pass while the receiver is still down no longer rewrites the `FileStore` file once
+  per kept SET (quadratic cost, holding the store's write lock): a pass that fails at once writes
+  nothing, and delivered SETs are removed in batches of 64.
+- A retry pass re-checks the stream status before every push and stops when the receiver pauses,
+  disables or deletes the stream meanwhile (SSF 1.0 Section 8.1.2.1). Previously it kept pushing from
+  the record read when the pass started.
+- A push that fails during a retry pass is kept after the older SETs instead of before them.
+- Re-enabling a paused poll stream moves its held SETs to the poll queue in one store change.
+- `set_status` (and so `expire_inactive`) no longer writes back the stream record it read before
+  pushing the stream-updated event; changes made during the push (e.g. `add_subject`) are kept.
+  `expire_inactive_at` re-reads each stream right before deciding, so receiver activity while
+  earlier streams were handled counts.
+
+### Added
+- `Transmitter::with_max_held(n)`: per-stream limit for the held queue (default unlimited).
+- `Transmitter::try_new`: returns the options validation error instead of panicking.
+- `StreamStore::peek_held`, `held_len`, `remove_held` and `release_held`, with default
+  implementations built on the existing methods, so custom stores keep compiling; `MemoryStore` and
+  `FileStore` implement them atomically.
+
+### Documentation
+- Upgrade note for 0.3.0 that was missing: streams created before 0.3.0 that already carried an
+  `inactivity_timeout` (advertised but not enforced then) become subject to expiry as soon as the
+  application calls `expire_inactive`.
+- README: held-queue limit and `FileStore` cost of kept SETs (Limitations), duplicate delivery after a
+  crash (assumption 12).
+
 ## [0.3.1] - 2026-12-10
 
 ### Fixed

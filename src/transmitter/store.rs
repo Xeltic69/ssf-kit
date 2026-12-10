@@ -76,6 +76,65 @@ pub trait StreamStore: Send + Sync + 'static {
     fn hold(&self, stream_id: &str, set: QueuedSet) -> impl Future<Output = Result<(), StoreError>> + Send;
     /// Take all held SETs (in order), leaving none held.
     fn take_held(&self, stream_id: &str) -> impl Future<Output = Result<Vec<QueuedSet>, StoreError>> + Send;
+
+    /// Return the held SETs (in order) without removing them. Used by retries, which remove a
+    /// SET only after it was delivered or finally rejected, so that a crash or a cancelled retry
+    /// never loses kept SETs.
+    ///
+    /// The default implementation takes the SETs and holds them again, which is correct but
+    /// neither atomic nor cheap; stores should override it (both built-in stores do).
+    fn peek_held(&self, stream_id: &str) -> impl Future<Output = Result<Vec<QueuedSet>, StoreError>> + Send {
+        async move {
+            let held = self.take_held(stream_id).await?;
+            for set in &held {
+                self.hold(stream_id, set.clone()).await?;
+            }
+            Ok(held)
+        }
+    }
+
+    /// Number of held SETs. The default implementation counts [`Self::peek_held`].
+    fn held_len(&self, stream_id: &str) -> impl Future<Output = Result<usize, StoreError>> + Send {
+        async move { Ok(self.peek_held(stream_id).await?.len()) }
+    }
+
+    /// Remove the held SETs with the given `jti`s (delivered or rejected), keeping the order of
+    /// the rest, in one change.
+    ///
+    /// The default implementation takes all held SETs and holds the others again; stores
+    /// should override it with a single atomic change (both built-in stores do).
+    fn remove_held(
+        &self,
+        stream_id: &str,
+        jtis: &[String],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        async move {
+            for set in self.take_held(stream_id).await? {
+                if !jtis.contains(&set.jti) {
+                    self.hold(stream_id, set).await?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Move all held SETs (in order) to the end of the poll queue, used when a paused poll stream
+    /// is enabled again. Returns the `jti`s that were moved.
+    ///
+    /// The default implementation enqueues them one by one before removing them from the held
+    /// queue (a crash in between leaves duplicates rather than losing SETs); stores should
+    /// override it with a single atomic change (both built-in stores do).
+    fn release_held(&self, stream_id: &str) -> impl Future<Output = Result<Vec<String>, StoreError>> + Send {
+        async move {
+            let held = self.peek_held(stream_id).await?;
+            let jtis: Vec<String> = held.iter().map(|s| s.jti.clone()).collect();
+            for set in held {
+                self.enqueue(stream_id, set).await?;
+            }
+            self.remove_held(stream_id, &jtis).await?;
+            Ok(jtis)
+        }
+    }
 }
 
 /// In-memory [`StreamStore`]. Data is lost on restart.
@@ -383,6 +442,38 @@ impl StreamStore for FileStore {
         }
         Ok(held)
     }
+
+    async fn peek_held(&self, stream_id: &str) -> Result<Vec<QueuedSet>, StoreError> {
+        self.inner.peek_held(stream_id).await
+    }
+
+    async fn held_len(&self, stream_id: &str) -> Result<usize, StoreError> {
+        self.inner.held_len(stream_id).await
+    }
+
+    async fn remove_held(&self, stream_id: &str, jtis: &[String]) -> Result<(), StoreError> {
+        if jtis.is_empty() {
+            return Ok(());
+        }
+        let _guard = self.write_lock.lock().await;
+        let before = self.inner.snapshot()?;
+        let before_len = self.inner.held_len(stream_id).await?;
+        self.inner.remove_held(stream_id, jtis).await?;
+        if self.inner.held_len(stream_id).await? != before_len {
+            self.commit(before)?;
+        }
+        Ok(())
+    }
+
+    async fn release_held(&self, stream_id: &str) -> Result<Vec<String>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let before = self.inner.snapshot()?;
+        let moved = self.inner.release_held(stream_id).await?;
+        if !moved.is_empty() {
+            self.commit(before)?;
+        }
+        Ok(moved)
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, StoreError> {
@@ -482,5 +573,37 @@ impl StreamStore for MemoryStore {
 
     async fn take_held(&self, stream_id: &str) -> Result<Vec<QueuedSet>, StoreError> {
         Ok(lock(&self.held)?.remove(stream_id).unwrap_or_default())
+    }
+
+    async fn peek_held(&self, stream_id: &str) -> Result<Vec<QueuedSet>, StoreError> {
+        Ok(lock(&self.held)?.get(stream_id).cloned().unwrap_or_default())
+    }
+
+    async fn held_len(&self, stream_id: &str) -> Result<usize, StoreError> {
+        Ok(lock(&self.held)?.get(stream_id).map_or(0, Vec::len))
+    }
+
+    async fn remove_held(&self, stream_id: &str, jtis: &[String]) -> Result<(), StoreError> {
+        let mut held = lock(&self.held)?;
+        if let Some(q) = held.get_mut(stream_id) {
+            let remove: std::collections::HashSet<&str> = jtis.iter().map(String::as_str).collect();
+            q.retain(|s| !remove.contains(s.jti.as_str()));
+            if q.is_empty() {
+                held.remove(stream_id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn release_held(&self, stream_id: &str) -> Result<Vec<String>, StoreError> {
+        let held = lock(&self.held)?.remove(stream_id).unwrap_or_default();
+        let jtis = held.iter().map(|s| s.jti.clone()).collect();
+        if !held.is_empty() {
+            lock(&self.queues)?
+                .entry(stream_id.to_string())
+                .or_default()
+                .extend(held);
+        }
+        Ok(jtis)
     }
 }
