@@ -195,10 +195,35 @@ Where the specs leave room, `ssf-kit` does the following:
 * `inactivity_timeout` is advertised but not enforced; no automatic stream expiry.
 * Authentication of management/poll requests is pluggable (`Authenticator`); only a static bearer-token
   implementation is included (no OAuth token introspection).
-* Push delivery happens inline in `publish` (no background queue/worker).
-* No outbound URL allow-listing for receiver-supplied push endpoints: a deployment must restrict
-  `endpoint_url` values (SSRF) before exposing stream creation to untrusted receivers.
+* Push delivery runs inside `publish` (concurrently across streams, bounded by
+  `max_concurrent_pushes`); there is no persistent retry queue for failed pushes.
 * Not run against the OpenID conformance suite yet.
+
+## Security
+
+* **Push endpoints (SSRF).** Receivers choose push `endpoint_url`s, so by default
+  (`EndpointPolicy::strict()`, used by `TransmitterOptions` and `PushClient::new()`):
+  only `https` URLs without credentials are accepted; IP-literal hosts are rejected at stream
+  create/update time if they are loopback, private (RFC 1918), link-local (incl. the
+  `169.254.169.254` metadata address), CGNAT `100.64/10` (incl. `100.100.100.200`), unique-local
+  `fc00::/7` (incl. `fd00:ec2::254`), multicast, unspecified, reserved or documentation addresses
+  (IPv4-mapped and NAT64 forms are unwrapped); host names are resolved by a custom resolver at
+  *connect time* and every blocked address is dropped, so DNS rebinding cannot reach internal
+  targets; redirects are never followed (a 3xx is reported as a failure and nothing is sent to the
+  redirect target); proxies from the environment are ignored; connect and request timeout is 5 s.
+  `EndpointPolicy::allow_local_development()` is an explicit opt-in that allows `http://` and
+  private targets; the examples and the end-to-end test use it. Use it only on trusted networks.
+* **Verification rate limit.** `min_verification_interval` defaults to 60 s; faster requests get 429.
+* **Slow receivers.** `publish` pushes to all streams concurrently, so one slow or hanging receiver
+  costs at most one timeout (5 s per attempt) and does not delay the others.
+* **Receiver authentication errors.** The push receiver router answers a missing or wrong
+  `Authorization` header with `400` and `{"err": "authentication_failed", ...}`. RFC 8935 Section 3
+  defers to standard HTTP authentication (RFC 7235, which would allow 401), but Section 2.3 and
+  Figure 4 report a credential failure ("Access token has expired.") as 400 `authentication_failed`;
+  we follow the RFC's own example so transmitters always get a machine-readable SET error code.
+  The transmitter's management and poll endpoints keep `401` for missing/invalid credentials, as
+  required by SSF 1.0 Tables 1-10.
+* Test keys in `tests/keys/` are public throw-away keys.
 
 ## Development
 

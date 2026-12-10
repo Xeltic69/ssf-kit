@@ -3,6 +3,28 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow SemVer.
 
+## [0.1.1] - 2026-12-10
+
+### Security
+- SSRF protection for push delivery: new `EndpointPolicy` (default strict: https only, no
+  loopback/private/link-local/CGNAT/unique-local/multicast/unspecified/metadata addresses), checked
+  on stream create/update and again after DNS resolution at connect time (custom resolver blocks DNS
+  rebinding); redirects disabled; proxies ignored; 5 s timeout. `allow_local_development()` is the
+  explicit opt-in used by the examples and tests.
+- `min_verification_interval` now defaults to 60 seconds.
+
+### Fixed
+- `publish` pushes to matching streams concurrently (bounded, `max_concurrent_pushes`, default 16),
+  so one slow receiver no longer delays delivery to all others.
+- `ssf decode` exits with code 1 when it reports structure problems (wrong `typ`, claims that do
+  not parse such as `events` as an array).
+- The push receiver router answers authentication failures with RFC 8935 `400`
+  `authentication_failed` instead of a bare `401`.
+
+### Added
+- `PushError::Blocked`, `PushClient::with_policy`, `delivery::policy::is_blocked_ip`.
+- Regression tests for each fix (47 tests in total).
+
 ## [0.1.0] - 2026-12-10
 
 First alpha release.

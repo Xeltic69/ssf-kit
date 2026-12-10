@@ -1,6 +1,6 @@
 [package]
 name = "ssf-kit"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "OpenID Shared Signals Framework 1.0, CAEP 1.0 and RISC 1.0 for Rust: typed events, SET signing/verification, transmitter engine, push/poll delivery"
 license = "MIT"
@@ -13,7 +13,7 @@ exclude = ["scripts/"]
 [features]
 default = ["client", "cli"]
 # HTTP clients (push delivery, poll client, configuration fetch, stream management client).
-client = ["dep:reqwest"]
+client = ["dep:reqwest", "tokio/net"]
 # Ready-made axum routers for transmitter and receiver endpoints.
 axum = ["dep:axum"]
 # The `ssf` command-line tool.
@@ -28,6 +28,7 @@ uuid = { version = "1", features = ["v4"] }
 url = "2"
 base64 = "0.22"
 tokio = { version = "1", features = ["sync", "time"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 reqwest = { version = "0.13", optional = true, default-features = false, features = ["json", "query", "rustls", "http2"] }
 axum = { version = "0.8", optional = true }
 clap = { version = "4", optional = true, features = ["derive"] }
@@ -47,6 +48,10 @@ required-features = ["axum", "client"]
 [[example]]
 name = "receiver"
 required-features = ["axum", "client"]
+
+[[test]]
+name = "cli"
+required-features = ["cli"]
 
 [[test]]
 name = "end_to_end"
