@@ -30,6 +30,8 @@ pub mod transmitter;
 
 #[cfg(feature = "client")]
 pub mod client;
+#[cfg(feature = "client")]
+mod http_body;
 
 #[cfg(feature = "axum")]
 pub mod axum;

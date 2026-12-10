@@ -157,7 +157,9 @@ ssf jwks <file|url>                           check that a JWKS loads as SET ver
 ssf events                                    list known event type URIs
 ```
 
-Exit codes: 0 valid, 1 invalid, 2 usage or I/O error. Generate a test key with
+Exit codes: 0 valid, 1 invalid (problems on stdout), 2 usage, input or I/O error (one `error:` line
+on stderr). The CLI never panics on malformed input (property-tested: random arguments, garbage
+tokens, non-object payloads, closed stdout pipes). Generate a test key with
 `openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out key.pem`.
 
 ## Tested against
@@ -246,6 +248,10 @@ Where the specs leave room, `ssf-kit` does the following:
     require ordered delivery; receivers that care should order by `iat`/`txn`.
 15. **Deleted streams and long polls:** deleting a stream (receiver `DELETE` or
     `InactivityAction::Delete`) wakes pending long polls on it, which answer 404.
+16. **Poll member names:** RFC 8936 Section 2.3 says each member name of `sets` "is the `jti`" of
+    that SET. `PollingReceiver` rejects a member whose SET carries a different `jti` with
+    `invalid_request` in `setErrs` (and does not acknowledge it), so it never acknowledges a SET it
+    did not receive under that name.
 
 ## Limitations
 
@@ -294,6 +300,13 @@ Where the specs leave room, `ssf-kit` does the following:
   we follow the RFC's own example so transmitters always get a machine-readable SET error code.
   The transmitter's management and poll endpoints keep `401` for missing/invalid credentials, as
   required by SSF 1.0 Tables 1-10.
+* **Response size limits.** Every HTTP response is read chunk by chunk with a limit, so a hostile
+  or broken peer cannot exhaust memory with a huge or endless (chunked) body: configuration, JWKS
+  and stream management responses up to `client::MAX_RESPONSE_BYTES` (4 MiB), poll responses up
+  to `poll::DEFAULT_MAX_POLL_RESPONSE_BYTES` (16 MiB, change with
+  `PollClient::with_max_response_bytes`); a larger body fails at once with a transport error.
+  Error bodies are cut without being read further (500 bytes for `ClientError::Status`, 64 KiB
+  for a push receiver's 400 answer). The axum routers keep axum's default 2 MB request body limit.
 * Test keys in `tests/keys/` are public throw-away keys.
 
 ## Development

@@ -38,6 +38,29 @@ pub enum ClientError {
     Pending,
 }
 
+/// Largest response body accepted from a transmitter's configuration, JWKS and stream
+/// management endpoints (4 MiB). Larger or endless responses fail with
+/// [`ClientError::Transport`] instead of exhausting memory. Error bodies are cut to the
+/// first 500 bytes without reading the rest.
+pub const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Bytes of a non-success response kept for [`ClientError::Status`].
+const ERROR_BODY_BYTES: usize = 500;
+
+/// Read a success body as UTF-8 text, bounded by [`MAX_RESPONSE_BYTES`].
+async fn read_text(resp: reqwest::Response) -> Result<String, ClientError> {
+    let bytes = crate::http_body::read_limited(resp, MAX_RESPONSE_BYTES)
+        .await
+        .map_err(|e| ClientError::Transport(e.to_string()))?;
+    String::from_utf8(bytes).map_err(|e| ClientError::Decode(format!("response is not UTF-8: {e}")))
+}
+
+/// First bytes of an error body, for messages only.
+async fn read_error_body(resp: reqwest::Response) -> String {
+    let bytes = crate::http_body::read_prefix(resp, ERROR_BODY_BYTES).await;
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -82,16 +105,13 @@ pub async fn fetch_configuration(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let body = resp
-        .text()
-        .await
-        .map_err(|e| ClientError::Transport(e.to_string()))?;
     if status != StatusCode::OK {
         return Err(ClientError::Status {
             status: status.as_u16(),
-            body: body.chars().take(500).collect(),
+            body: read_error_body(resp).await,
         });
     }
+    let body = read_text(resp).await?;
     let raw: serde_json::Value =
         serde_json::from_str(&body).map_err(|e| ClientError::Decode(e.to_string()))?;
     let config: TransmitterConfiguration =
@@ -131,7 +151,8 @@ pub async fn fetch_jwks(jwks_uri: &str) -> Result<JwkSet, ClientError> {
             body: String::new(),
         });
     }
-    resp.json().await.map_err(|e| ClientError::Decode(e.to_string()))
+    let body = read_text(resp).await?;
+    serde_json::from_str(&body).map_err(|e| ClientError::Decode(e.to_string()))
 }
 
 /// Stream management client used by a receiver.
@@ -208,19 +229,16 @@ impl TransmitterClient {
             .await
             .map_err(|e| ClientError::Transport(e.to_string()))?;
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| ClientError::Transport(e.to_string()))?;
         if status == StatusCode::ACCEPTED {
             return Err(ClientError::Pending);
         }
         if !status.is_success() {
             return Err(ClientError::Status {
                 status: status.as_u16(),
-                body: text.chars().take(500).collect(),
+                body: read_error_body(resp).await,
             });
         }
+        let text = read_text(resp).await?;
         if text.trim().is_empty() {
             return Ok(None);
         }

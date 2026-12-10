@@ -1,6 +1,11 @@
 //! CLI behaviour tests (exit codes).
+//!
+//! Exit status contract: 0 = valid / success, 1 = checked input is invalid, 2 = usage,
+//! input or I/O error. A Rust panic exits with 101, which must never happen.
 
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+use proptest::prelude::*;
 
 use ssf_kit::jsonwebtoken::{EncodingKey, Header, encode};
 use ssf_kit::{Algorithm, SecEvent, SetBuilder, SetSigner, SubjectId};
@@ -13,6 +18,18 @@ fn ssf(args: &[&str]) -> i32 {
         .status
         .code()
         .unwrap_or(-1)
+}
+
+/// Exit code and stderr.
+fn ssf_err(args: &[&str]) -> (i32, String) {
+    let o = Command::new(env!("CARGO_BIN_EXE_ssf"))
+        .args(args)
+        .output()
+        .expect("run ssf");
+    (
+        o.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&o.stderr).into_owned(),
+    )
 }
 
 fn claims() -> ssf_kit::SetClaims {
@@ -78,4 +95,141 @@ fn verify_exit_codes() {
         ]),
         1
     );
+}
+
+const GEN: &[&str] = &[
+    "generate",
+    "--iss",
+    "https://tr.example.com",
+    "--aud",
+    "x",
+    "--sub-email",
+    "a@example.com",
+    "--hs256-secret",
+    "k",
+];
+
+#[test]
+fn generate_rejects_non_object_payload_without_panicking() {
+    // Regression: `--payload '[1]'` for session-revoked panicked (exit 101) while adding
+    // `event_timestamp` to a JSON array.
+    for (event, payload) in [
+        ("session-revoked", "[1]"),
+        ("session-revoked", "\"x\""),
+        ("session-revoked", "5"),
+        ("credential-change", "null"),
+        ("session-revoked", "{"),
+    ] {
+        let mut args = GEN.to_vec();
+        args.extend(["--event", event, "--payload", payload]);
+        let (code, err) = ssf_err(&args);
+        assert_eq!(code, 2, "{event} {payload}: {err}");
+        assert!(err.starts_with("error: --payload"), "{err}");
+    }
+}
+
+#[test]
+fn generate_rejects_unknown_short_event_name() {
+    let mut args = GEN.to_vec();
+    args.extend(["--event", "no-such-event"]);
+    let (code, err) = ssf_err(&args);
+    assert_eq!(code, 2);
+    assert!(err.contains("unknown event type"), "{err}");
+}
+
+#[test]
+fn unreadable_tokens_give_clear_errors() {
+    for (arg, needle) in [
+        ("", "empty"),
+        ("   ", "empty"),
+        ("no-such-file", "neither an existing file nor a compact JWS"),
+        ("a.b", "not a compact JWS"),
+    ] {
+        let (code, err) = ssf_err(&["decode", arg]);
+        assert_eq!(code, 2, "{arg:?}: {err}");
+        assert!(err.contains(needle), "{arg:?}: {err}");
+        assert!(!err.contains("InvalidToken"), "{err}");
+    }
+}
+
+#[test]
+fn bad_key_material_gives_clear_error() {
+    let mut args = GEN[..7].to_vec();
+    args.extend(["--key", "Cargo.toml"]);
+    let (code, err) = ssf_err(&args);
+    assert_eq!(code, 2);
+    assert!(
+        err.starts_with("error: key error: ") && !err.contains("InvalidKeyFormat"),
+        "{err}"
+    );
+}
+
+#[test]
+fn max_age_must_be_non_negative() {
+    let t = SetSigner::hs256(b"k", None).unwrap().sign(&claims()).unwrap();
+    let base = [
+        "verify",
+        &t,
+        "--iss",
+        "https://tr.example.com",
+        "--hs256-secret",
+        "k",
+    ];
+    let mut ok = base.to_vec();
+    ok.extend(["--max-age", "18446744073709551615"]);
+    assert_eq!(ssf(&ok), 0);
+    let mut neg = base.to_vec();
+    neg.push("--max-age=-1");
+    assert_eq!(ssf(&neg), 2);
+}
+
+#[test]
+fn closed_stdout_does_not_panic() {
+    // Regression: `println!` panics when stdout is a closed pipe (e.g. `ssf decode ... | head -1`
+    // on Unix, where Rust ignores SIGPIPE). The exit status must still reflect the result.
+    let t = SetSigner::hs256(b"k", None).unwrap().sign(&claims()).unwrap();
+    for (args, want) in [(vec!["decode", t.as_str()], 0), (vec!["events"], 0)] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_ssf"))
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn ssf");
+        drop(child.stdout.take());
+        let o = child.wait_with_output().expect("wait ssf");
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(!err.contains("panicked"), "{args:?}: {err}");
+        assert_eq!(o.status.code(), Some(want), "{args:?}: {err}");
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+
+    /// Garbage tokens and mutated SETs never crash the CLI: the exit status is 1 or 2.
+    #[test]
+    fn cli_never_panics_on_garbage(
+        junk in "[A-Za-z0-9_.=-]{0,120}",
+        idx in 0usize..300,
+        cmd in prop::sample::select(vec!["decode", "verify"]),
+    ) {
+        let t = SetSigner::hs256(b"k", None).unwrap().sign(&claims()).unwrap();
+        let mut mutated: Vec<char> = t.chars().collect();
+        let i = idx % mutated.len();
+        mutated[i] = if mutated[i] == 'A' { 'B' } else { 'A' };
+        let mutated: String = mutated.into_iter().collect();
+        for token in [junk.as_str(), mutated.as_str()] {
+            if token.is_empty() || token.starts_with('-') {
+                continue;
+            }
+            let args: Vec<&str> = if cmd == "decode" {
+                vec!["decode", token]
+            } else {
+                vec!["verify", token, "--iss", "https://tr.example.com", "--hs256-secret", "k"]
+            };
+            let (code, err) = ssf_err(&args);
+            prop_assert!(!err.contains("panicked"), "{args:?}: {err}");
+            prop_assert!((0..=2).contains(&code), "{args:?}: exit {code}: {err}");
+        }
+    }
 }

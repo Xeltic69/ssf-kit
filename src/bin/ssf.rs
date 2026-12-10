@@ -1,8 +1,9 @@
 //! `ssf`: command-line tool for OpenID Shared Signals (SSF 1.0, CAEP 1.0, RISC 1.0).
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::OnceLock;
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
@@ -13,7 +14,13 @@ use ssf_kit::set::{SetBuilder, SetSigner, SetVerifier, decode_unverified};
 use ssf_kit::{Algorithm, SecEvent, SubjectId};
 
 #[derive(Parser)]
-#[command(name = "ssf", version, about = "OpenID Shared Signals Framework 1.0 / CAEP 1.0 / RISC 1.0 tool", long_about = None)]
+#[command(
+    name = "ssf",
+    version,
+    about = "OpenID Shared Signals Framework 1.0 / CAEP 1.0 / RISC 1.0 tool",
+    long_about = None,
+    after_help = "Exit status: 0 = success (SET or configuration valid), 1 = checked input is invalid (problems reported on stdout), 2 = usage, input or I/O error (message on stderr)."
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -38,9 +45,9 @@ enum Cmd {
         aud: Vec<String>,
         #[command(flatten)]
         key: VerifyKeyArgs,
-        /// Reject SETs older than this many seconds.
+        /// Reject SETs older than this many seconds (non-negative).
         #[arg(long)]
-        max_age: Option<i64>,
+        max_age: Option<u64>,
         /// Require the `txn` claim.
         #[arg(long)]
         require_txn: bool,
@@ -143,21 +150,49 @@ struct SubjectArgs {
     sub_id: Option<String>,
 }
 
+/// Stdout error other than a closed pipe, reported once at exit.
+static STDOUT_ERROR: OnceLock<String> = OnceLock::new();
+
+/// `println!` replacement that never panics: a closed pipe (`ssf decode ... | head -1`)
+/// silently stops the output, any other write error is reported at exit (status 2).
+macro_rules! out {
+    ($($arg:tt)*) => { emit(format_args!($($arg)*)) };
+}
+
+fn emit(args: std::fmt::Arguments<'_>) {
+    let mut o = std::io::stdout().lock();
+    if let Err(e) = o.write_fmt(args).and_then(|()| o.write_all(b"\n"))
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        let _ = STDOUT_ERROR.set(format!("writing to stdout: {e}"));
+    }
+}
+
 fn read_token(arg: &str) -> Result<String, String> {
-    if arg == "-" {
+    let token = if arg == "-" {
         let mut s = String::new();
         std::io::stdin()
             .read_to_string(&mut s)
-            .map_err(|e| e.to_string())?;
-        return Ok(s.trim().to_string());
+            .map_err(|e| format!("reading stdin: {e}"))?;
+        s
+    } else {
+        let p = PathBuf::from(arg);
+        if arg.len() < 4096 && p.is_file() {
+            std::fs::read_to_string(&p).map_err(|e| format!("{arg}: {e}"))?
+        } else if !arg.contains('.') && !arg.trim().is_empty() {
+            let shown: String = arg.chars().take(60).collect();
+            return Err(format!(
+                "`{shown}` is neither an existing file nor a compact JWS (header.payload.signature)"
+            ));
+        } else {
+            arg.to_string()
+        }
+    };
+    let token = token.trim();
+    if token.is_empty() {
+        return Err("the SET is empty".into());
     }
-    let p = PathBuf::from(arg);
-    if arg.len() < 4096 && p.is_file() {
-        return std::fs::read_to_string(p)
-            .map(|s| s.trim().to_string())
-            .map_err(|e| e.to_string());
-    }
-    Ok(arg.trim().to_string())
+    Ok(token.to_string())
 }
 
 fn parse_alg(s: &str) -> Result<Algorithm, String> {
@@ -165,15 +200,18 @@ fn parse_alg(s: &str) -> Result<Algorithm, String> {
         .map_err(|_| format!("unknown algorithm {s}"))
 }
 
-fn resolve_event(name: &str) -> String {
+fn resolve_event(name: &str) -> Result<String, String> {
+    // RFC 8417 2.2: event type identifiers are URIs.
     if name.contains(':') {
-        return name.to_string();
+        return Ok(name.to_string());
     }
     uri::ALL
         .iter()
         .find(|u| u.rsplit('/').next() == Some(name))
         .map(|s| s.to_string())
-        .unwrap_or_else(|| name.to_string())
+        .ok_or_else(|| {
+            format!("unknown event type `{name}`: give a full URI or a short name listed by `ssf events`")
+        })
 }
 
 fn pretty(v: &impl serde::Serialize) -> String {
@@ -238,9 +276,9 @@ async fn run(cli: Cli) -> Result<bool, String> {
         Cmd::Decode { token } => {
             let token = read_token(&token)?;
             let (header, claims) = decode_unverified(&token).map_err(|e| e.to_string())?;
-            println!("header:\n{}", pretty(&header));
-            println!("claims:\n{}", pretty(&claims));
-            println!("signature: NOT verified (use `ssf verify`)");
+            out!("header:\n{}", pretty(&header));
+            out!("claims:\n{}", pretty(&claims));
+            out!("signature: NOT verified (use `ssf verify`)");
             let mut notes = summarize(&claims);
             let typ = header.typ.as_deref().map(str::to_ascii_lowercase);
             if !matches!(
@@ -258,7 +296,7 @@ async fn run(cli: Cli) -> Result<bool, String> {
             // Exit non-zero when any structural problem was reported.
             let bad = notes.iter().any(|n| n.starts_with("problem"));
             for n in notes {
-                println!("{n}");
+                out!("{n}");
             }
             Ok(!bad)
         }
@@ -275,7 +313,7 @@ async fn run(cli: Cli) -> Result<bool, String> {
             if !aud.is_empty() {
                 v = v.with_audience(aud);
             }
-            v.max_age = max_age;
+            v.max_age = max_age.map(|m| i64::try_from(m).unwrap_or(i64::MAX));
             v.require_txn = require_txn;
             v = if let Some(src) = key.jwks {
                 v.with_jwks(&load_jwks(&src).await?).map_err(|e| e.to_string())?
@@ -290,15 +328,15 @@ async fn run(cli: Cli) -> Result<bool, String> {
             };
             match v.verify(&token) {
                 Ok(set) => {
-                    println!("VALID");
-                    println!("claims:\n{}", pretty(&set.claims));
+                    out!("VALID");
+                    out!("claims:\n{}", pretty(&set.claims));
                     for n in summarize(&serde_json::to_value(&set.claims).unwrap_or_default()) {
-                        println!("{n}");
+                        out!("{n}");
                     }
                     Ok(true)
                 }
                 Err(e) => {
-                    println!("INVALID: {e} (RFC 8935 error code: {})", e.error_code());
+                    out!("INVALID: {e} (RFC 8935 error code: {})", e.error_code());
                     Ok(false)
                 }
             }
@@ -313,11 +351,17 @@ async fn run(cli: Cli) -> Result<bool, String> {
             key,
             print_jwks,
         } => {
-            let event_type = resolve_event(&event);
+            let event_type = resolve_event(&event)?;
             let mut payload: Value = match payload {
-                Some(p) => serde_json::from_str(&p).map_err(|e| format!("--payload: {e}"))?,
+                Some(p) => {
+                    serde_json::from_str(&p).map_err(|e| format!("--payload is not valid JSON: {e}"))?
+                }
                 None => json!({}),
             };
+            // RFC 8417 2.2: each event payload is a JSON object.
+            if !payload.is_object() {
+                return Err("--payload must be a JSON object".into());
+            }
             if event_type == uri::SESSION_REVOKED && payload.get("event_timestamp").is_none() {
                 payload["event_timestamp"] = json!(ssf_kit::set::now());
             }
@@ -327,7 +371,8 @@ async fn run(cli: Cli) -> Result<bool, String> {
             } else if let Some(o) = subject.sub_opaque {
                 SubjectId::opaque(o)
             } else if let Some(j) = subject.sub_id {
-                serde_json::from_str(&j).map_err(|e| format!("--sub-id: {e}"))?
+                serde_json::from_str(&j)
+                    .map_err(|e| format!("--sub-id is not a valid subject identifier: {e}"))?
             } else {
                 return Err("one of --sub-email, --sub-opaque or --sub-id is required".into());
             };
@@ -346,7 +391,7 @@ async fn run(cli: Cli) -> Result<bool, String> {
             } else {
                 return Err("one of --key or --hs256-secret is required".into());
             };
-            println!("{}", signer.sign(&b.build()).map_err(|e| e.to_string())?);
+            out!("{}", signer.sign(&b.build()).map_err(|e| e.to_string())?);
             if print_jwks {
                 eprintln!("{}", pretty(&signer.jwks().map_err(|e| e.to_string())?));
             }
@@ -376,16 +421,16 @@ async fn run(cli: Cli) -> Result<bool, String> {
                     .map_err(|e| e.to_string())?;
                 (r.raw, r.config, r.findings, r.url)
             };
-            println!("source: {source}");
+            out!("source: {source}");
             if json {
-                println!("{}", pretty(&raw));
+                out!("{}", pretty(&raw));
             }
-            println!("issuer: {}", config.issuer);
-            println!(
+            out!("issuer: {}", config.issuer);
+            out!(
                 "spec_version: {}",
                 config.spec_version.as_deref().unwrap_or("(absent)")
             );
-            println!(
+            out!(
                 "delivery_methods_supported: {}",
                 config
                     .delivery_methods_supported
@@ -402,17 +447,17 @@ async fn run(cli: Cli) -> Result<bool, String> {
                 ("verification_endpoint", &config.verification_endpoint),
             ];
             for (k, v) in endpoints {
-                println!("{k}: {}", v.as_deref().unwrap_or("(absent)"));
+                out!("{k}: {}", v.as_deref().unwrap_or("(absent)"));
             }
             if !config.extra.is_empty() {
                 let keys: Vec<&String> = config.extra.keys().collect();
-                println!("non-SSF members: {keys:?}");
+                out!("non-SSF members: {keys:?}");
             }
             let errors = findings.iter().filter(|f| f.error).count();
             for f in &findings {
-                println!("{f}");
+                out!("{f}");
             }
-            println!(
+            out!(
                 "result: {} ({errors} errors, {} warnings)",
                 if errors == 0 { "VALID" } else { "INVALID" },
                 findings.len() - errors
@@ -434,9 +479,9 @@ async fn run(cli: Cli) -> Result<bool, String> {
                 };
                 let ok = SetVerifier::new("x").with_jwks(&one).is_ok();
                 usable += usize::from(ok);
-                println!("kid={kid} alg={alg} loads={ok}");
+                out!("kid={kid} alg={alg} loads={ok}");
             }
-            println!(
+            out!(
                 "result: {usable}/{} keys usable for SET verification",
                 set.keys.len()
             );
@@ -444,7 +489,7 @@ async fn run(cli: Cli) -> Result<bool, String> {
         }
         Cmd::Events => {
             for u in uri::ALL {
-                println!("{u}");
+                out!("{u}");
             }
             Ok(true)
         }
@@ -453,7 +498,12 @@ async fn run(cli: Cli) -> Result<bool, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run(Cli::parse()).await {
+    let result = run(Cli::parse()).await;
+    if let Some(e) = STDOUT_ERROR.get() {
+        eprintln!("error: {e}");
+        return ExitCode::from(2);
+    }
+    match result {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(e) => {

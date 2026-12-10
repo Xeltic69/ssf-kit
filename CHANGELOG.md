@@ -3,6 +3,43 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow SemVer.
 
+## [0.4.0] - 2026-12-10
+
+Robustness release: hostile peers and malformed input.
+
+### Fixed
+- HTTP clients no longer buffer unbounded response bodies. A hostile or broken transmitter (or
+  push receiver) could exhaust memory with a huge `Content-Length` or an endless chunked body in
+  `fetch_configuration`, `fetch_jwks`, every `TransmitterClient` call, `PollClient::poll` and
+  `PushClient::push` (400 answers). Bodies are now read with a limit and fail at once.
+- `PollingReceiver` acknowledged a SET under whatever member name the transmitter used. A member
+  name that is not the SET's `jti` (RFC 8936 Section 2.3) is now rejected with `invalid_request`
+  before the SET reaches the duplicate cache, so a correctly named redelivery is still accepted.
+- `SetVerifier`: extreme `leeway` / `max_age` values overflowed `now + leeway` and
+  `now - max_age - leeway` (panic in debug builds, wrong comparison in release builds). The checks
+  now saturate; negative values count as 0.
+- `SetVerifier` reported a correctly signed SET with a non-JSON or non-object payload as a bad
+  signature; it is now `malformed SET` (`invalid_request`).
+- Error messages from the JWT layer printed bare variant names such as `InvalidToken` or
+  `InvalidKeyFormat`; they now say what is wrong (e.g. "not a compact JWS ...").
+- CLI: `ssf generate --payload '[1]'` (any non-object payload for session-revoked) panicked with
+  exit 101; non-object payloads and unknown short event names are now usage errors (exit 2).
+- CLI: writing to a closed pipe (`ssf events | head -1`) panicked; output now stops quietly, other
+  stdout errors exit 2.
+- CLI: a negative `--max-age` is rejected by argument parsing; an argument that is neither a file
+  nor a compact JWS, an empty SET and unreadable files give one clear `error:` line with exit 2.
+
+### Added
+- `client::MAX_RESPONSE_BYTES` (4 MiB), `delivery::poll::DEFAULT_MAX_POLL_RESPONSE_BYTES`
+  (16 MiB) and `PollClient::with_max_response_bytes`.
+- Tests: `tests/hostile_peers.rs` (raw TCP peer with lying `Content-Length`, endless chunked
+  bodies, oversized error bodies, mislabeled poll members), `tests/hostile_http.rs` (property
+  tests: mutated requests against every transmitter endpoint and the push receiver never get a 5xx),
+  CLI property test (random arguments never panic) and exit-code tests.
+
+### Changed
+- The `ssf --help` text documents the exit codes.
+
 ## [0.3.2] - 2026-12-10
 
 ### Fixed

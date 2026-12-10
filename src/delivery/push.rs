@@ -121,7 +121,9 @@ impl PushClient {
         match status {
             202 => Ok(()),
             400 => {
-                let body = resp.bytes().await.unwrap_or_default();
+                // RFC 8935 2.3 error bodies are small JSON objects; read no more than
+                // 64 KiB of whatever a (possibly hostile) receiver sends.
+                let body = crate::http_body::read_prefix(resp, 64 * 1024).await;
                 match serde_json::from_slice::<SetErrorResponse>(&body) {
                     Ok(e) => Err(PushError::Rejected(e)),
                     Err(_) => Err(PushError::Http(400)),

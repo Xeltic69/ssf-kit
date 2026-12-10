@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use super::{PollRequest, PollResponse, SetErrorResponse, SetReceiver};
+use super::{PollRequest, PollResponse, SetErrorCode, SetErrorResponse, SetReceiver};
 use crate::set::VerifiedSet;
 
 /// Poll request failure.
@@ -24,7 +24,12 @@ pub struct PollClient {
     http: reqwest::Client,
     endpoint: String,
     authorization: Option<String>,
+    max_response_bytes: usize,
 }
+
+/// Default limit for one poll response body (16 MiB), see
+/// [`PollClient::with_max_response_bytes`].
+pub const DEFAULT_MAX_POLL_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 impl PollClient {
     /// `authorization` is the full `Authorization` header value, if any.
@@ -38,7 +43,17 @@ impl PollClient {
             http,
             endpoint: endpoint.into(),
             authorization,
+            max_response_bytes: DEFAULT_MAX_POLL_RESPONSE_BYTES,
         }
+    }
+
+    /// Limit for one poll response body (default [`DEFAULT_MAX_POLL_RESPONSE_BYTES`]).
+    /// A larger or endless response fails with [`PollError::Transport`] instead of
+    /// exhausting memory; ask for fewer SETs per poll (`maxEvents`) if real batches
+    /// come close to it.
+    pub fn with_max_response_bytes(mut self, limit: usize) -> Self {
+        self.max_response_bytes = limit;
+        self
     }
 
     /// Send one poll request (RFC 8936 2.4) and return the response.
@@ -55,8 +70,7 @@ impl PollClient {
         if resp.status().as_u16() != 200 {
             return Err(PollError::Http(resp.status().as_u16()));
         }
-        let body = resp
-            .bytes()
+        let body = crate::http_body::read_limited(resp, self.max_response_bytes)
             .await
             .map_err(|e| PollError::Transport(e.to_string()))?;
         serde_json::from_slice(&body).map_err(|e| PollError::Decode(e.to_string()))
@@ -135,6 +149,14 @@ impl PollingReceiver {
             ..Default::default()
         };
         for (jti, token) in resp.sets {
+            // RFC 8936 2.3: each member name is the `jti` of the SET. A mismatch would
+            // acknowledge a different SET than the one received, so reject it before the
+            // SET reaches the duplicate cache.
+            if let Some(e) = jti_mismatch(&jti, &token) {
+                batch.rejected.insert(jti.clone(), e.clone());
+                self.pending_errs.insert(jti, e);
+                continue;
+            }
             match self.receiver.accept(&token) {
                 Ok((set, duplicate)) => {
                     self.pending_ack.push(jti);
@@ -170,4 +192,17 @@ impl PollingReceiver {
         }
         Ok(())
     }
+}
+
+/// Error for a poll response member whose name is not the SET's `jti`
+/// (RFC 8936 Section 2.3). Undecodable SETs are left to the verifier.
+fn jti_mismatch(member: &str, token: &str) -> Option<SetErrorResponse> {
+    let (_, claims) = crate::set::decode_unverified(token).ok()?;
+    let jti = claims.get("jti").and_then(|v| v.as_str())?;
+    (jti != member).then(|| {
+        SetErrorResponse::new(
+            SetErrorCode::InvalidRequest,
+            "poll response member name does not match the SET's jti (RFC 8936 Section 2.3)",
+        )
+    })
 }

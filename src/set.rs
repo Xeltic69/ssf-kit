@@ -243,7 +243,7 @@ impl SetSigner {
         } else {
             return Err(SetError::AlgorithmNotAllowed(alg));
         }
-        .map_err(|e| SetError::Key(e.to_string()))?;
+        .map_err(|e| SetError::Key(jwt_error_text(&e)))?;
         Ok(SetSigner { key, alg, kid })
     }
 
@@ -251,7 +251,7 @@ impl SetSigner {
     /// parties share a secret).
     pub fn hs256(secret: &[u8], kid: Option<String>) -> Result<Self, SetError> {
         Ok(SetSigner {
-            key: EncodingKey::from_secret(secret).map_err(|e| SetError::Key(e.to_string()))?,
+            key: EncodingKey::from_secret(secret).map_err(|e| SetError::Key(jwt_error_text(&e)))?,
             alg: Algorithm::HS256,
             kid,
         })
@@ -272,7 +272,7 @@ impl SetSigner {
         let mut header = Header::new(self.alg);
         header.typ = Some(SET_TYP.to_string());
         header.kid = self.kid.clone();
-        jsonwebtoken::encode(&header, claims, &self.key).map_err(|e| SetError::Key(e.to_string()))
+        jsonwebtoken::encode(&header, claims, &self.key).map_err(|e| SetError::Key(jwt_error_text(&e)))
     }
 
     /// Public JWK for this signer (not available for HMAC keys).
@@ -281,7 +281,7 @@ impl SetSigner {
             return Err(SetError::Key("HMAC keys have no public JWK".into()));
         }
         let mut jwk =
-            Jwk::from_encoding_key(&self.key, self.alg).map_err(|e| SetError::Key(e.to_string()))?;
+            Jwk::from_encoding_key(&self.key, self.alg).map_err(|e| SetError::Key(jwt_error_text(&e)))?;
         jwk.common.key_id = self.kid.clone();
         jwk.common.public_key_use = Some(PublicKeyUse::Signature);
         Ok(jwk)
@@ -317,9 +317,10 @@ pub struct SetVerifier {
     pub audience: Option<Vec<String>>,
     /// Accepted algorithms (default RS256 and ES256).
     pub algorithms: Vec<Algorithm>,
-    /// Clock skew tolerance in seconds (default 60).
+    /// Clock skew tolerance in seconds (default 60; negative values count as 0).
     pub leeway: i64,
-    /// Reject SETs whose `iat` is older than this many seconds (default: no limit).
+    /// Reject SETs whose `iat` is older than this many seconds (default: no limit;
+    /// negative values count as 0).
     pub max_age: Option<i64>,
     /// Require the top-level `sub_id` claim (SSF 1.0 3.1; default true).
     pub require_sub_id: bool,
@@ -380,7 +381,7 @@ impl SetVerifier {
             if matches!(jwk.common.public_key_use, Some(PublicKeyUse::Encryption)) {
                 continue;
             }
-            let key = DecodingKey::from_jwk(jwk).map_err(|e| SetError::Key(e.to_string()))?;
+            let key = DecodingKey::from_jwk(jwk).map_err(|e| SetError::Key(jwt_error_text(&e)))?;
             let alg = jwk.common.key_algorithm.and_then(|a| match a {
                 KeyAlgorithm::RS256 => Some(Algorithm::RS256),
                 KeyAlgorithm::RS384 => Some(Algorithm::RS384),
@@ -408,7 +409,7 @@ impl SetVerifier {
         } else {
             return Err(SetError::AlgorithmNotAllowed(alg));
         }
-        .map_err(|e| SetError::Key(e.to_string()))?;
+        .map_err(|e| SetError::Key(jwt_error_text(&e)))?;
         self.keys.push(VerifyKey {
             kid,
             alg: Some(alg),
@@ -422,7 +423,7 @@ impl SetVerifier {
         self.keys.push(VerifyKey {
             kid: None,
             alg: Some(Algorithm::HS256),
-            key: DecodingKey::from_secret(secret).map_err(|e| SetError::Key(e.to_string()))?,
+            key: DecodingKey::from_secret(secret).map_err(|e| SetError::Key(jwt_error_text(&e)))?,
         });
         if !self.algorithms.contains(&Algorithm::HS256) {
             self.algorithms.push(Algorithm::HS256);
@@ -433,7 +434,8 @@ impl SetVerifier {
     /// Verify a compact SET.
     pub fn verify(&self, token: &str) -> Result<VerifiedSet, SetError> {
         let token = token.trim();
-        let header = jsonwebtoken::decode_header(token).map_err(|e| SetError::Malformed(e.to_string()))?;
+        let header =
+            jsonwebtoken::decode_header(token).map_err(|e| SetError::Malformed(jwt_error_text(&e)))?;
         check_typ(&header)?;
         if !self.algorithms.contains(&header.alg) {
             return Err(SetError::AlgorithmNotAllowed(header.alg));
@@ -457,13 +459,23 @@ impl SetVerifier {
         validation.validate_aud = false;
         validation.required_spec_claims.clear();
         let mut payload: Option<Value> = None;
+        let mut malformed: Option<String> = None;
         for k in candidates {
-            if let Ok(data) = jsonwebtoken::decode::<Value>(token, &k.key, &validation) {
-                payload = Some(data.claims);
-                break;
+            match jsonwebtoken::decode::<Value>(token, &k.key, &validation) {
+                Ok(data) => {
+                    payload = Some(data.claims);
+                    break;
+                }
+                // A broken encoding is reported as such rather than as a bad signature.
+                Err(e) if is_encoding_error(&e) => malformed = Some(jwt_error_text(&e)),
+                Err(_) => {}
             }
         }
-        let payload = payload.ok_or(SetError::BadSignature)?;
+        let payload = match (payload, malformed) {
+            (Some(p), _) => p,
+            (None, Some(m)) => return Err(SetError::Malformed(m)),
+            (None, None) => return Err(SetError::BadSignature),
+        };
         let claims = self.check_claims(payload)?;
         Ok(VerifiedSet {
             header,
@@ -496,11 +508,13 @@ impl SetVerifier {
         }
         let iat = claims.iat.ok_or(SetError::MissingClaim("iat"))?;
         let now = now();
-        if iat > now + self.leeway {
+        // Saturating arithmetic: extreme `leeway` / `max_age` settings must not overflow.
+        let leeway = self.leeway.max(0);
+        if iat > now.saturating_add(leeway) {
             return Err(SetError::IssuedInFuture);
         }
         if let Some(max) = self.max_age
-            && iat < now - max - self.leeway
+            && iat < now.saturating_sub(max.max(0)).saturating_sub(leeway)
         {
             return Err(SetError::TooOld);
         }
@@ -525,6 +539,35 @@ impl SetVerifier {
     }
 }
 
+/// Human-readable text for a `jsonwebtoken` error. Its `Display` prints bare variant
+/// names such as `InvalidToken` or `InvalidKeyFormat`.
+fn jwt_error_text(e: &jsonwebtoken::errors::Error) -> String {
+    use jsonwebtoken::errors::ErrorKind as K;
+    match e.kind() {
+        K::InvalidToken => {
+            "not a compact JWS (expected three base64url parts separated by dots)".into()
+        }
+        K::InvalidSignature => "signature verification failed".into(),
+        K::InvalidEcdsaKey => "not a valid ECDSA key for this algorithm".into(),
+        K::InvalidEddsaKey => "not a valid EdDSA key".into(),
+        K::InvalidRsaKey(m) => format!("not a valid RSA key: {m}"),
+        K::InvalidKeyFormat => "key data is not in a supported format (PEM: PKCS#8, PKCS#1 for RSA, SEC1 for EC; or a JWK whose members do not form a valid key)"
+            .into(),
+        K::InvalidAlgorithmName => "unknown algorithm name".into(),
+        K::UnsupportedAlgorithm => "algorithm not supported for this key".into(),
+        K::InvalidAlgorithm | K::MissingAlgorithm => "the key does not match the token's algorithm".into(),
+        K::Base64(err) => format!("not valid base64url: {err}"),
+        K::Json(err) => format!("not valid JSON: {err}"),
+        K::Utf8(err) => format!("not valid UTF-8: {err}"),
+        _ => e.to_string(),
+    }
+}
+
+fn is_encoding_error(e: &jsonwebtoken::errors::Error) -> bool {
+    use jsonwebtoken::errors::ErrorKind as K;
+    matches!(e.kind(), K::InvalidToken | K::Base64(_) | K::Json(_) | K::Utf8(_))
+}
+
 fn check_typ(header: &Header) -> Result<(), SetError> {
     let ok = header.typ.as_deref().is_some_and(|t| {
         let t = t.to_ascii_lowercase();
@@ -541,15 +584,16 @@ fn check_typ(header: &Header) -> Result<(), SetError> {
 pub fn decode_unverified(token: &str) -> Result<(Header, Value), SetError> {
     use base64::Engine;
     let token = token.trim();
-    let header = jsonwebtoken::decode_header(token).map_err(|e| SetError::Malformed(e.to_string()))?;
+    let header = jsonwebtoken::decode_header(token).map_err(|e| SetError::Malformed(jwt_error_text(&e)))?;
     let payload_b64 = token
         .split('.')
         .nth(1)
         .ok_or_else(|| SetError::Malformed("not a compact JWS".into()))?;
     let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(payload_b64.trim_end_matches('='))
-        .map_err(|e| SetError::Malformed(e.to_string()))?;
-    let payload = serde_json::from_slice(&bytes).map_err(|e| SetError::Malformed(e.to_string()))?;
+        .map_err(|e| SetError::Malformed(format!("payload is not valid base64url: {e}")))?;
+    let payload = serde_json::from_slice(&bytes)
+        .map_err(|e| SetError::Malformed(format!("payload is not valid JSON: {e}")))?;
     Ok((header, payload))
 }
 
@@ -680,5 +724,82 @@ mod tests {
         let (h, p) = decode_unverified(&t).unwrap();
         assert_eq!(h.typ.as_deref(), Some(SET_TYP));
         assert_eq!(p["iss"], "https://tr.example.com");
+    }
+
+    #[test]
+    fn extreme_leeway_and_max_age_do_not_overflow() {
+        // Regression: `now + leeway` and `now - max_age - leeway` overflowed (a panic in
+        // debug builds, a wrapped and therefore wrong comparison in release builds).
+        let s = SetSigner::hs256(b"k", None).unwrap();
+        let fresh = s.sign(&claims()).unwrap();
+        let mut old = claims();
+        old.iat = Some(i64::MIN);
+        let old = s.sign(&old).unwrap();
+        let mut future = claims();
+        future.iat = Some(i64::MAX);
+        let future = s.sign(&future).unwrap();
+        for leeway in [i64::MIN, -1, 0, 60, i64::MAX] {
+            for max_age in [None, Some(i64::MIN), Some(-5), Some(0), Some(600), Some(i64::MAX)] {
+                let mut v = verifier().with_hs256(b"k").unwrap();
+                v.leeway = leeway;
+                v.max_age = max_age;
+                assert!(
+                    v.verify(&fresh).is_ok(),
+                    "fresh, leeway {leeway} max_age {max_age:?}"
+                );
+                // Exact answers in i128: `iat = i64::MIN` is too old unless the limit
+                // now - max_age - leeway lies below i64::MIN; `iat = i64::MAX` is in the
+                // future unless the leeway is unbounded.
+                let too_old = max_age.is_some_and(|m| {
+                    let limit = i128::from(now()) - i128::from(m.max(0)) - i128::from(leeway.max(0));
+                    i128::from(i64::MIN) < limit
+                });
+                assert_eq!(
+                    v.verify(&old).is_err(),
+                    too_old,
+                    "old, leeway {leeway} max_age {max_age:?}"
+                );
+                assert_eq!(
+                    v.verify(&future).is_err(),
+                    leeway < i64::MAX,
+                    "future, leeway {leeway} max_age {max_age:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn error_messages_are_readable() {
+        let v = verifier().with_hs256(b"k").unwrap();
+        for bad in ["", "abc", "a.b", "%%%.%%%.%%%"] {
+            let msg = v.verify(bad).unwrap_err().to_string();
+            assert!(!msg.contains("InvalidToken"), "{bad:?}: {msg}");
+            assert!(msg.starts_with("malformed SET: "), "{bad:?}: {msg}");
+            assert!(decode_unverified(bad).is_err());
+        }
+        let e = SetSigner::from_pem(Algorithm::ES256, b"not a key", None).unwrap_err();
+        assert!(!e.to_string().contains("InvalidKeyFormat"), "{e}");
+        let e = SetSigner::from_pem(Algorithm::ES256, RSA_PRIV, None).unwrap_err();
+        assert!(e.to_string().starts_with("key error: "), "{e}");
+    }
+
+    #[test]
+    fn correctly_signed_garbage_payload_is_malformed_not_bad_signature() {
+        use base64::Engine;
+        let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+        let header = b64(br#"{"typ":"secevent+jwt","alg":"HS256"}"#);
+        let key = EncodingKey::from_secret(b"k").unwrap();
+        let v = verifier().with_hs256(b"k").unwrap();
+        for payload in [&b"not json"[..], b"\xff\xfe", b"[1,2]", b"\"s\""] {
+            let msg = format!("{header}.{}", b64(payload));
+            let sig = jsonwebtoken::crypto::sign(msg.as_bytes(), &key, Algorithm::HS256).unwrap();
+            let token = format!("{msg}.{sig}");
+            let err = v.verify(&token).unwrap_err();
+            assert!(matches!(err, SetError::Malformed(_)), "{payload:?}: {err}");
+            assert_eq!(err.error_code(), SetErrorCode::InvalidRequest);
+        }
+        // A wrong key still reports a bad signature.
+        let t = SetSigner::hs256(b"other", None).unwrap().sign(&claims()).unwrap();
+        assert!(matches!(v.verify(&t), Err(SetError::BadSignature)));
     }
 }

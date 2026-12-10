@@ -1,6 +1,6 @@
 [package]
 name = "ssf-kit"
-version = "0.3.2"
+version = "0.4.0"
 edition = "2024"
 description = "OpenID Shared Signals Framework 1.0, CAEP 1.0 and RISC 1.0 for Rust: typed events, SET signing/verification, transmitter engine, push/poll delivery"
 license = "MIT"
@@ -57,3 +57,11 @@ required-features = ["cli"]
 [[test]]
 name = "end_to_end"
 required-features = ["axum", "client"]
+
+[[test]]
+name = "hostile_http"
+required-features = ["axum", "client"]
+
+[[test]]
+name = "hostile_peers"
+required-features = ["client"]
