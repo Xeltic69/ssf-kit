@@ -85,10 +85,12 @@ impl ComplexSubject {
     /// SSF 1.0 Section 8.1.3.1: two complex subjects match if, for every field,
     /// the field is undefined in either subject or identical in both.
     pub fn matches(&self, other: &ComplexSubject) -> bool {
-        self.members.iter().all(|(name, mine)| match other.members.get(name) {
-            None => true,
-            Some(theirs) => mine.matches(theirs),
-        })
+        self.members
+            .iter()
+            .all(|(name, mine)| match other.members.get(name) {
+                None => true,
+                Some(theirs) => mine.matches(theirs),
+            })
     }
 }
 
@@ -173,7 +175,10 @@ impl SubjectId {
     fn validate_into(&self, out: &mut Vec<String>, path: &str, in_container: bool) {
         let mut req = |name: &str, v: &str| {
             if v.is_empty() {
-                out.push(format!("{path}{}: member `{name}` must not be empty", self.format()));
+                out.push(format!(
+                    "{path}{}: member `{name}` must not be empty",
+                    self.format()
+                ));
             }
         };
         match self {
@@ -196,10 +201,7 @@ impl SubjectId {
                 req("iss", iss);
                 req("jti", jti);
             }
-            SubjectId::SamlAssertionId {
-                issuer,
-                assertion_id,
-            } => {
+            SubjectId::SamlAssertionId { issuer, assertion_id } => {
                 req("issuer", issuer);
                 req("assertion_id", assertion_id);
             }
@@ -256,10 +258,7 @@ impl SubjectId {
                 put("iss", iss);
                 put("jti", jti);
             }
-            SubjectId::SamlAssertionId {
-                issuer,
-                assertion_id,
-            } => {
+            SubjectId::SamlAssertionId { issuer, assertion_id } => {
                 put("issuer", issuer);
                 put("assertion_id", assertion_id);
             }
@@ -427,9 +426,7 @@ mod tests {
     #[test]
     fn validation_catches_nesting_and_empties() {
         let nested = SubjectId::Aliases {
-            identifiers: vec![SubjectId::Aliases {
-                identifiers: vec![],
-            }],
+            identifiers: vec![SubjectId::Aliases { identifiers: vec![] }],
         };
         let p = nested.validate();
         assert!(p.iter().any(|s| s.contains("nested")), "{p:?}");

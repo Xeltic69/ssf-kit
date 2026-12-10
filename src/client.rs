@@ -8,7 +8,9 @@ use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::config::{Finding, TransmitterConfiguration, ValidationOptions, WELL_KNOWN_RISC, WELL_KNOWN_SSF, well_known_url};
+use crate::config::{
+    Finding, TransmitterConfiguration, ValidationOptions, WELL_KNOWN_RISC, WELL_KNOWN_SSF, well_known_url,
+};
 use crate::stream::{
     AddSubjectRequest, RemoveSubjectRequest, StreamConfigRequest, StreamConfiguration, StreamStatus,
     VerificationRequest,
@@ -80,21 +82,28 @@ pub async fn fetch_configuration(
         .get(reqwest::header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let body = resp.text().await.map_err(|e| ClientError::Transport(e.to_string()))?;
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| ClientError::Transport(e.to_string()))?;
     if status != StatusCode::OK {
         return Err(ClientError::Status {
             status: status.as_u16(),
             body: body.chars().take(500).collect(),
         });
     }
-    let raw: serde_json::Value = serde_json::from_str(&body).map_err(|e| ClientError::Decode(e.to_string()))?;
+    let raw: serde_json::Value =
+        serde_json::from_str(&body).map_err(|e| ClientError::Decode(e.to_string()))?;
     let config: TransmitterConfiguration =
         serde_json::from_value(raw.clone()).map_err(|e| ClientError::Decode(e.to_string()))?;
     let mut findings = config.validate(Some(issuer), opts);
-    if !content_type
-        .as_deref()
-        .is_some_and(|c| c.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/json"))
-    {
+    if !content_type.as_deref().is_some_and(|c| {
+        c.split(';')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .eq_ignore_ascii_case("application/json")
+    }) {
         findings.push(Finding {
             error: true,
             message: format!("response Content-Type must be application/json, got {content_type:?}"),
@@ -164,7 +173,11 @@ impl TransmitterClient {
 
     /// Fetch the transmitter's JWKS.
     pub async fn jwks(&self) -> Result<JwkSet, ClientError> {
-        let uri = self.config.jwks_uri.as_deref().ok_or(ClientError::MissingEndpoint("jwks_uri"))?;
+        let uri = self
+            .config
+            .jwks_uri
+            .as_deref()
+            .ok_or(ClientError::MissingEndpoint("jwks_uri"))?;
         fetch_jwks(uri).await
     }
 
@@ -177,7 +190,10 @@ impl TransmitterClient {
         body: Option<&B>,
     ) -> Result<Option<T>, ClientError> {
         let url = endpoint.ok_or(ClientError::MissingEndpoint(name))?;
-        let mut req = self.http.request(method, url).header(reqwest::header::ACCEPT, "application/json");
+        let mut req = self
+            .http
+            .request(method, url)
+            .header(reqwest::header::ACCEPT, "application/json");
         if let Some(id) = query {
             req = req.query(&[("stream_id", id)]);
         }
@@ -187,9 +203,15 @@ impl TransmitterClient {
         if let Some(a) = &self.authorization {
             req = req.header(reqwest::header::AUTHORIZATION, a);
         }
-        let resp = req.send().await.map_err(|e| ClientError::Transport(e.to_string()))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
         let status = resp.status();
-        let text = resp.text().await.map_err(|e| ClientError::Transport(e.to_string()))?;
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| ClientError::Transport(e.to_string()))?;
         if status == StatusCode::ACCEPTED {
             return Err(ClientError::Pending);
         }
@@ -202,7 +224,9 @@ impl TransmitterClient {
         if text.trim().is_empty() {
             return Ok(None);
         }
-        serde_json::from_str(&text).map(Some).map_err(|e| ClientError::Decode(e.to_string()))
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| ClientError::Decode(e.to_string()))
     }
 
     fn check_iss(&self, c: StreamConfiguration) -> Result<StreamConfiguration, ClientError> {
@@ -223,7 +247,13 @@ impl TransmitterClient {
     /// Create a stream (POST configuration endpoint).
     pub async fn create_stream(&self, req: &StreamConfigRequest) -> Result<StreamConfiguration, ClientError> {
         let c = self
-            .call(Method::POST, self.config.configuration_endpoint.as_ref(), "configuration_endpoint", None, Some(req))
+            .call(
+                Method::POST,
+                self.config.configuration_endpoint.as_ref(),
+                "configuration_endpoint",
+                None,
+                Some(req),
+            )
             .await?;
         self.check_iss(Self::need(c)?)
     }
@@ -231,7 +261,13 @@ impl TransmitterClient {
     /// Read one stream.
     pub async fn get_stream(&self, stream_id: &str) -> Result<StreamConfiguration, ClientError> {
         let c = self
-            .call::<(), _>(Method::GET, self.config.configuration_endpoint.as_ref(), "configuration_endpoint", Some(stream_id), None)
+            .call::<(), _>(
+                Method::GET,
+                self.config.configuration_endpoint.as_ref(),
+                "configuration_endpoint",
+                Some(stream_id),
+                None,
+            )
             .await?;
         self.check_iss(Self::need(c)?)
     }
@@ -239,8 +275,14 @@ impl TransmitterClient {
     /// List all streams of this receiver.
     pub async fn list_streams(&self) -> Result<Vec<StreamConfiguration>, ClientError> {
         let v: Vec<StreamConfiguration> = Self::need(
-            self.call::<(), _>(Method::GET, self.config.configuration_endpoint.as_ref(), "configuration_endpoint", None, None)
-                .await?,
+            self.call::<(), _>(
+                Method::GET,
+                self.config.configuration_endpoint.as_ref(),
+                "configuration_endpoint",
+                None,
+                None,
+            )
+            .await?,
         )?;
         v.into_iter().map(|c| self.check_iss(c)).collect()
     }
@@ -248,15 +290,30 @@ impl TransmitterClient {
     /// Update (PATCH) a stream.
     pub async fn update_stream(&self, req: &StreamConfigRequest) -> Result<StreamConfiguration, ClientError> {
         let c = self
-            .call(Method::PATCH, self.config.configuration_endpoint.as_ref(), "configuration_endpoint", None, Some(req))
+            .call(
+                Method::PATCH,
+                self.config.configuration_endpoint.as_ref(),
+                "configuration_endpoint",
+                None,
+                Some(req),
+            )
             .await?;
         self.check_iss(Self::need(c)?)
     }
 
     /// Replace (PUT) a stream.
-    pub async fn replace_stream(&self, req: &StreamConfigRequest) -> Result<StreamConfiguration, ClientError> {
+    pub async fn replace_stream(
+        &self,
+        req: &StreamConfigRequest,
+    ) -> Result<StreamConfiguration, ClientError> {
         let c = self
-            .call(Method::PUT, self.config.configuration_endpoint.as_ref(), "configuration_endpoint", None, Some(req))
+            .call(
+                Method::PUT,
+                self.config.configuration_endpoint.as_ref(),
+                "configuration_endpoint",
+                None,
+                Some(req),
+            )
             .await?;
         self.check_iss(Self::need(c)?)
     }
@@ -277,23 +334,41 @@ impl TransmitterClient {
     /// Read stream status.
     pub async fn get_status(&self, stream_id: &str) -> Result<StreamStatus, ClientError> {
         Self::need(
-            self.call::<(), _>(Method::GET, self.config.status_endpoint.as_ref(), "status_endpoint", Some(stream_id), None)
-                .await?,
+            self.call::<(), _>(
+                Method::GET,
+                self.config.status_endpoint.as_ref(),
+                "status_endpoint",
+                Some(stream_id),
+                None,
+            )
+            .await?,
         )
     }
 
     /// Update stream status.
     pub async fn update_status(&self, req: &StreamStatus) -> Result<StreamStatus, ClientError> {
         Self::need(
-            self.call(Method::POST, self.config.status_endpoint.as_ref(), "status_endpoint", None, Some(req))
-                .await?,
+            self.call(
+                Method::POST,
+                self.config.status_endpoint.as_ref(),
+                "status_endpoint",
+                None,
+                Some(req),
+            )
+            .await?,
         )
     }
 
     /// Add a subject.
     pub async fn add_subject(&self, req: &AddSubjectRequest) -> Result<(), ClientError> {
-        self.call::<_, serde_json::Value>(Method::POST, self.config.add_subject_endpoint.as_ref(), "add_subject_endpoint", None, Some(req))
-            .await?;
+        self.call::<_, serde_json::Value>(
+            Method::POST,
+            self.config.add_subject_endpoint.as_ref(),
+            "add_subject_endpoint",
+            None,
+            Some(req),
+        )
+        .await?;
         Ok(())
     }
 

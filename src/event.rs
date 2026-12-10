@@ -16,12 +16,10 @@ pub mod uri {
     /// SSF 1.0 8.1.4.1
     pub const VERIFICATION: &str = "https://schemas.openid.net/secevent/ssf/event-type/verification";
     /// SSF 1.0 8.1.5
-    pub const STREAM_UPDATED: &str =
-        "https://schemas.openid.net/secevent/ssf/event-type/stream-updated";
+    pub const STREAM_UPDATED: &str = "https://schemas.openid.net/secevent/ssf/event-type/stream-updated";
 
     /// CAEP 1.0 3.1
-    pub const SESSION_REVOKED: &str =
-        "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
+    pub const SESSION_REVOKED: &str = "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
     /// CAEP 1.0 3.2
     pub const TOKEN_CLAIMS_CHANGE: &str =
         "https://schemas.openid.net/secevent/caep/event-type/token-claims-change";
@@ -48,14 +46,11 @@ pub mod uri {
     pub const ACCOUNT_CREDENTIAL_CHANGE_REQUIRED: &str =
         "https://schemas.openid.net/secevent/risc/event-type/account-credential-change-required";
     /// RISC 1.0 2.2
-    pub const ACCOUNT_PURGED: &str =
-        "https://schemas.openid.net/secevent/risc/event-type/account-purged";
+    pub const ACCOUNT_PURGED: &str = "https://schemas.openid.net/secevent/risc/event-type/account-purged";
     /// RISC 1.0 2.3
-    pub const ACCOUNT_DISABLED: &str =
-        "https://schemas.openid.net/secevent/risc/event-type/account-disabled";
+    pub const ACCOUNT_DISABLED: &str = "https://schemas.openid.net/secevent/risc/event-type/account-disabled";
     /// RISC 1.0 2.4
-    pub const ACCOUNT_ENABLED: &str =
-        "https://schemas.openid.net/secevent/risc/event-type/account-enabled";
+    pub const ACCOUNT_ENABLED: &str = "https://schemas.openid.net/secevent/risc/event-type/account-enabled";
     /// RISC 1.0 2.5
     pub const IDENTIFIER_CHANGED: &str =
         "https://schemas.openid.net/secevent/risc/event-type/identifier-changed";
@@ -83,8 +78,7 @@ pub mod uri {
     pub const RECOVERY_INFORMATION_CHANGED: &str =
         "https://schemas.openid.net/secevent/risc/event-type/recovery-information-changed";
     /// RISC 1.0 2.11 (deprecated: use CAEP session-revoked)
-    pub const SESSIONS_REVOKED: &str =
-        "https://schemas.openid.net/secevent/risc/event-type/sessions-revoked";
+    pub const SESSIONS_REVOKED: &str = "https://schemas.openid.net/secevent/risc/event-type/sessions-revoked";
 
     /// All event type URIs known to this crate.
     pub const ALL: [&str; 24] = [
@@ -406,7 +400,10 @@ pub enum SecEvent {
     /// Deprecated by RISC 1.0 2.11; new implementations must use CAEP session-revoked.
     SessionsRevoked(RiscEmpty),
     /// Any event type this crate does not model.
-    Unknown { event_type: String, payload: Value },
+    Unknown {
+        event_type: String,
+        payload: Value,
+    },
 }
 
 macro_rules! event_dispatch {
@@ -484,7 +481,10 @@ impl SecEvent {
         };
         let common = |c: &CaepCommon, need: &mut dyn FnMut(bool, &str)| {
             if let Some(ie) = &c.initiating_entity {
-                need(ie.is_known(), "initiating_entity must be admin, user, policy or system");
+                need(
+                    ie.is_known(),
+                    "initiating_entity must be admin, user, policy or system",
+                );
             }
         };
         match self {
@@ -509,10 +509,16 @@ impl SecEvent {
                 common(&e.common, &mut need);
             }
             SecEvent::DeviceComplianceChange(e) => {
-                for (name, v) in [("previous_status", &e.previous_status), ("current_status", &e.current_status)] {
+                for (name, v) in [
+                    ("previous_status", &e.previous_status),
+                    ("current_status", &e.current_status),
+                ] {
                     match v {
                         None => need(false, &format!("`{name}` is REQUIRED")),
-                        Some(s) => need(s.is_known(), &format!("`{name}` must be compliant or not-compliant")),
+                        Some(s) => need(
+                            s.is_known(),
+                            &format!("`{name}` must be compliant or not-compliant"),
+                        ),
                     }
                 }
                 common(&e.common, &mut need);
@@ -534,7 +540,10 @@ impl SecEvent {
             SecEvent::CredentialCompromise(e) => {
                 need(e.credential_type.is_some(), "`credential_type` is REQUIRED");
             }
-            SecEvent::StreamUpdated(e) => need(e.status.0.is_known(), "`status` must be enabled, paused or disabled"),
+            SecEvent::StreamUpdated(e) => need(
+                e.status.0.is_known(),
+                "`status` must be enabled, paused or disabled",
+            ),
             _ => {}
         }
         p
@@ -552,7 +561,11 @@ mod tests {
         let e = SecEvent::from_parts(uri::CREDENTIAL_CHANGE, v.clone()).unwrap();
         assert_eq!(e.payload(), v);
         assert!(e.validate().is_empty(), "custom credential types are allowed");
-        let bad = SecEvent::from_parts(uri::CREDENTIAL_CHANGE, json!({"credential_type": "pin", "change_type": "zap"})).unwrap();
+        let bad = SecEvent::from_parts(
+            uri::CREDENTIAL_CHANGE,
+            json!({"credential_type": "pin", "change_type": "zap"}),
+        )
+        .unwrap();
         assert_eq!(bad.validate().len(), 1);
     }
 

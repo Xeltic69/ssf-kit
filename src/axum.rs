@@ -47,7 +47,8 @@ fn api_err(e: ApiError) -> Response {
 }
 
 fn parse<T: DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
-    serde_json::from_slice(body).map_err(|e| api_err(ApiError::new(400, format!("invalid request body: {e}"))))
+    serde_json::from_slice(body)
+        .map_err(|e| api_err(ApiError::new(400, format!("invalid request body: {e}"))))
 }
 
 fn authenticate<S: StreamStore>(st: &TxState<S>, headers: &HeaderMap) -> Result<ReceiverContext, Response> {
@@ -89,7 +90,11 @@ async fn create<S: StreamStore>(State(st): St<S>, h: HeaderMap, body: Bytes) -> 
     }
 }
 
-async fn read<S: StreamStore>(State(st): St<S>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn read<S: StreamStore>(
+    State(st): St<S>,
+    h: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     let ctx = tri!(authenticate(&st, &h));
     match q.get("stream_id") {
         Some(id) => match st.engine.get_stream(&ctx, id).await {
@@ -121,7 +126,11 @@ async fn put<S: StreamStore>(State(st): St<S>, h: HeaderMap, body: Bytes) -> Res
     }
 }
 
-async fn delete<S: StreamStore>(State(st): St<S>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn delete<S: StreamStore>(
+    State(st): St<S>,
+    h: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     let ctx = tri!(authenticate(&st, &h));
     let Some(id) = q.get("stream_id") else {
         return api_err(ApiError::new(400, "stream_id query parameter is required"));
@@ -132,7 +141,11 @@ async fn delete<S: StreamStore>(State(st): St<S>, h: HeaderMap, Query(q): Query<
     }
 }
 
-async fn status_get<S: StreamStore>(State(st): St<S>, h: HeaderMap, Query(q): Query<HashMap<String, String>>) -> Response {
+async fn status_get<S: StreamStore>(
+    State(st): St<S>,
+    h: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     let ctx = tri!(authenticate(&st, &h));
     let Some(id) = q.get("stream_id") else {
         return api_err(ApiError::new(400, "stream_id query parameter is required"));
@@ -179,10 +192,19 @@ async fn verify<S: StreamStore>(State(st): St<S>, h: HeaderMap, body: Bytes) -> 
     }
 }
 
-async fn poll<S: StreamStore>(State(st): St<S>, h: HeaderMap, Path(stream_id): Path<String>, body: Bytes) -> Response {
+async fn poll<S: StreamStore>(
+    State(st): St<S>,
+    h: HeaderMap,
+    Path(stream_id): Path<String>,
+    body: Bytes,
+) -> Response {
     let ctx = tri!(authenticate(&st, &h));
     // RFC 8936 2.5.1: invalid poll requests get 400 with an undefined body.
-    let req = if body.is_empty() { Default::default() } else { tri!(parse(&body)) };
+    let req = if body.is_empty() {
+        Default::default()
+    } else {
+        tri!(parse(&body))
+    };
     match st.engine.poll(&ctx, &stream_id, req).await {
         Ok(r) => json(StatusCode::OK, &r),
         Err(e) => api_err(e),
@@ -192,7 +214,10 @@ async fn poll<S: StreamStore>(State(st): St<S>, h: HeaderMap, Path(stream_id): P
 /// Router for all transmitter endpoints, using the paths in
 /// [`crate::transmitter::EndpointPaths`]. The well-known path is derived from the
 /// issuer per SSF 1.0 7.2 (path issuers get `/.well-known/ssf-configuration/<path>`).
-pub fn transmitter_router<S: StreamStore>(engine: Arc<Transmitter<S>>, auth: Arc<dyn Authenticator>) -> Router {
+pub fn transmitter_router<S: StreamStore>(
+    engine: Arc<Transmitter<S>>,
+    auth: Arc<dyn Authenticator>,
+) -> Router {
     let opts = engine.options().clone();
     let wk = well_known_url(&opts.issuer, WELL_KNOWN_SSF)
         .map(|u| u.path().to_string())
@@ -251,5 +276,8 @@ async fn push_endpoint(State(st): State<Arc<RxState>>, h: HeaderMap, body: Bytes
 pub fn receiver_router(path: &str, receiver: Arc<SetReceiver>, authorization: Option<String>) -> Router {
     Router::new()
         .route(path, post(push_endpoint))
-        .with_state(Arc::new(RxState { receiver, authorization }))
+        .with_state(Arc::new(RxState {
+            receiver,
+            authorization,
+        }))
 }

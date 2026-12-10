@@ -48,13 +48,15 @@ pub trait StreamStore: Send + Sync + 'static {
     /// Load a stream.
     fn get(&self, stream_id: &str) -> impl Future<Output = Result<Option<StreamRecord>, StoreError>> + Send;
     /// List streams, optionally only those owned by `owner`.
-    fn list(&self, owner: Option<&str>) -> impl Future<Output = Result<Vec<StreamRecord>, StoreError>> + Send;
+    fn list(&self, owner: Option<&str>)
+    -> impl Future<Output = Result<Vec<StreamRecord>, StoreError>> + Send;
     /// Replace a stored stream.
     fn update(&self, rec: StreamRecord) -> impl Future<Output = Result<(), StoreError>> + Send;
     /// Delete a stream and its queues. Returns whether it existed.
     fn delete(&self, stream_id: &str) -> impl Future<Output = Result<bool, StoreError>> + Send;
     /// Append a SET to the poll queue.
-    fn enqueue(&self, stream_id: &str, set: QueuedSet) -> impl Future<Output = Result<(), StoreError>> + Send;
+    fn enqueue(&self, stream_id: &str, set: QueuedSet)
+    -> impl Future<Output = Result<(), StoreError>> + Send;
     /// Return up to `max` SETs that were never delivered or whose last delivery is
     /// older than `redeliver_before`, marking them delivered at `now`. The boolean
     /// says whether more eligible SETs remain.

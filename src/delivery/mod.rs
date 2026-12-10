@@ -163,26 +163,24 @@ impl SetReceiver {
             .verifier
             .verify(token)
             .map_err(|e| SetErrorResponse::new(e.error_code(), e.to_string()))?;
-        if let Ok(SecEvent::Verification(v)) = set.claims.event() {
-            if let Some(state) = v.state {
-                let known = self
-                    .expected_states
-                    .lock()
-                    .expect("state set poisoned")
-                    .remove(&state);
-                if !known {
-                    return Err(SetErrorResponse::new(
-                        SetErrorCode::InvalidState,
-                        "verification state does not match any outstanding request",
-                    ));
-                }
+        if let Ok(SecEvent::Verification(v)) = set.claims.event()
+            && let Some(state) = v.state
+        {
+            let known = self
+                .expected_states
+                .lock()
+                .expect("state set poisoned")
+                .remove(&state);
+            if !known {
+                return Err(SetErrorResponse::new(
+                    SetErrorCode::InvalidState,
+                    "verification state does not match any outstanding request",
+                ));
             }
         }
         let duplicate = self.seen.check_and_insert(set.jti());
-        if !duplicate {
-            if let Some(sink) = &self.sink {
-                let _ = sink.send(set.clone());
-            }
+        if !duplicate && let Some(sink) = &self.sink {
+            let _ = sink.send(set.clone());
         }
         Ok((set, duplicate))
     }
@@ -196,7 +194,13 @@ impl SetReceiver {
             duplicate: false,
         };
         let ct_ok = content_type
-            .map(|c| c.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(SET_MEDIA_TYPE))
+            .map(|c| {
+                c.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case(SET_MEDIA_TYPE)
+            })
             .unwrap_or(false);
         if !ct_ok {
             return reject(SetErrorResponse::new(
@@ -205,7 +209,10 @@ impl SetReceiver {
             ));
         }
         let Ok(token) = std::str::from_utf8(body) else {
-            return reject(SetErrorResponse::new(SetErrorCode::InvalidRequest, "body is not UTF-8"));
+            return reject(SetErrorResponse::new(
+                SetErrorCode::InvalidRequest,
+                "body is not UTF-8",
+            ));
         };
         match self.accept(token) {
             Ok((set, duplicate)) => PushOutcome {
@@ -253,7 +260,10 @@ mod tests {
     use crate::subject::SubjectId;
 
     fn receiver() -> (SetReceiver, SetSigner) {
-        let v = SetVerifier::new("https://tr").with_audience(["rp"]).with_hs256(b"k").unwrap();
+        let v = SetVerifier::new("https://tr")
+            .with_audience(["rp"])
+            .with_hs256(b"k")
+            .unwrap();
         (SetReceiver::new(v), SetSigner::hs256(b"k", None).unwrap())
     }
 

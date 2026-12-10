@@ -188,7 +188,9 @@ impl TransmitterOptions {
             paths: EndpointPaths::default(),
             events_supported: crate::event::uri::ALL
                 .iter()
-                .filter(|u| **u != crate::event::uri::VERIFICATION && **u != crate::event::uri::STREAM_UPDATED)
+                .filter(|u| {
+                    **u != crate::event::uri::VERIFICATION && **u != crate::event::uri::STREAM_UPDATED
+                })
                 .map(|s| s.to_string())
                 .collect(),
             delivery_methods: vec![DELIVERY_PUSH.into(), DELIVERY_POLL.into()],
@@ -229,7 +231,9 @@ pub struct Transmitter<S: StreamStore> {
 
 impl<S: StreamStore> std::fmt::Debug for Transmitter<S> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Transmitter").field("issuer", &self.opts.issuer).finish_non_exhaustive()
+        f.debug_struct("Transmitter")
+            .field("issuer", &self.opts.issuer)
+            .finish_non_exhaustive()
     }
 }
 
@@ -285,7 +289,11 @@ impl<S: StreamStore> Transmitter<S> {
             add_subject_endpoint: Some(self.url(&p.add_subject)),
             remove_subject_endpoint: Some(self.url(&p.remove_subject)),
             verification_endpoint: Some(self.url(&p.verification)),
-            critical_subject_members: self.opts.critical_subject_members.clone().filter(|v| !v.is_empty()),
+            critical_subject_members: self
+                .opts
+                .critical_subject_members
+                .clone()
+                .filter(|v| !v.is_empty()),
             authorization_schemes: self.opts.authorization_schemes.clone().filter(|v| !v.is_empty()),
             default_subjects: Some(self.opts.default_subjects.clone()),
             extra: Default::default(),
@@ -314,7 +322,10 @@ impl<S: StreamStore> Transmitter<S> {
         // SSF 8.1.1.1: without `delivery`, assume poll.
         let mut d = d.unwrap_or_else(Delivery::poll);
         if !self.opts.delivery_methods.contains(&d.method) {
-            return Err(ApiError::bad_request(format!("delivery method {} not supported", d.method)));
+            return Err(ApiError::bad_request(format!(
+                "delivery method {} not supported",
+                d.method
+            )));
         }
         if d.is_push() {
             let ep = d
@@ -337,7 +348,10 @@ impl<S: StreamStore> Transmitter<S> {
         req: StreamConfigRequest,
     ) -> Result<StreamConfiguration, ApiError> {
         if !self.opts.allow_multiple_streams && !self.store.list(Some(&ctx.receiver_id)).await?.is_empty() {
-            return Err(ApiError::new(409, "transmitter does not support multiple streams per receiver"));
+            return Err(ApiError::new(
+                409,
+                "transmitter does not support multiple streams per receiver",
+            ));
         }
         let stream_id = uuid::Uuid::new_v4().simple().to_string();
         let delivery = self.resolve_delivery(&stream_id, req.delivery)?;
@@ -370,7 +384,11 @@ impl<S: StreamStore> Transmitter<S> {
     }
 
     /// Read one stream (SSF 1.0 8.1.1.2 with `stream_id`).
-    pub async fn get_stream(&self, ctx: &ReceiverContext, stream_id: &str) -> Result<StreamConfiguration, ApiError> {
+    pub async fn get_stream(
+        &self,
+        ctx: &ReceiverContext,
+        stream_id: &str,
+    ) -> Result<StreamConfiguration, ApiError> {
         let rec = self.owned(ctx, stream_id).await?;
         Ok(self.touch(rec).await?.config)
     }
@@ -386,8 +404,15 @@ impl<S: StreamStore> Transmitter<S> {
             .collect())
     }
 
-    fn check_transmitter_supplied(cur: &StreamConfiguration, req: &StreamConfigRequest) -> Result<(), ApiError> {
-        let mismatch = |name: &str| Err(ApiError::bad_request(format!("{name} does not match the transmitter value")));
+    fn check_transmitter_supplied(
+        cur: &StreamConfiguration,
+        req: &StreamConfigRequest,
+    ) -> Result<(), ApiError> {
+        let mismatch = |name: &str| {
+            Err(ApiError::bad_request(format!(
+                "{name} does not match the transmitter value"
+            )))
+        };
         if req.iss.as_ref().is_some_and(|v| *v != cur.iss) {
             return mismatch("iss");
         }
@@ -397,10 +422,16 @@ impl<S: StreamStore> Transmitter<S> {
         if req.events_supported.is_some() && req.events_supported != cur.events_supported {
             return mismatch("events_supported");
         }
-        if req.events_delivered.as_ref().is_some_and(|v| *v != cur.events_delivered) {
+        if req
+            .events_delivered
+            .as_ref()
+            .is_some_and(|v| *v != cur.events_delivered)
+        {
             return mismatch("events_delivered");
         }
-        if req.min_verification_interval.is_some() && req.min_verification_interval != cur.min_verification_interval {
+        if req.min_verification_interval.is_some()
+            && req.min_verification_interval != cur.min_verification_interval
+        {
             return mismatch("min_verification_interval");
         }
         if req.inactivity_timeout.is_some() && req.inactivity_timeout != cur.inactivity_timeout {
@@ -416,7 +447,10 @@ impl<S: StreamStore> Transmitter<S> {
         ctx: &ReceiverContext,
         req: StreamConfigRequest,
     ) -> Result<StreamConfiguration, ApiError> {
-        let id = req.stream_id.clone().ok_or_else(|| ApiError::bad_request("stream_id is required"))?;
+        let id = req
+            .stream_id
+            .clone()
+            .ok_or_else(|| ApiError::bad_request("stream_id is required"))?;
         let mut rec = self.owned(ctx, &id).await?;
         Self::check_transmitter_supplied(&rec.config, &req)?;
         if let Some(d) = req.delivery {
@@ -439,7 +473,10 @@ impl<S: StreamStore> Transmitter<S> {
         ctx: &ReceiverContext,
         req: StreamConfigRequest,
     ) -> Result<StreamConfiguration, ApiError> {
-        let id = req.stream_id.clone().ok_or_else(|| ApiError::bad_request("stream_id is required"))?;
+        let id = req
+            .stream_id
+            .clone()
+            .ok_or_else(|| ApiError::bad_request("stream_id is required"))?;
         let mut rec = self.owned(ctx, &id).await?;
         Self::check_transmitter_supplied(&rec.config, &req)?;
         rec.config.delivery = self.resolve_delivery(&id, req.delivery)?;
@@ -468,16 +505,28 @@ impl<S: StreamStore> Transmitter<S> {
     }
 
     /// Update stream status on the receiver's request (SSF 1.0 8.1.2.2).
-    pub async fn update_status(&self, ctx: &ReceiverContext, req: StreamStatus) -> Result<StreamStatus, ApiError> {
+    pub async fn update_status(
+        &self,
+        ctx: &ReceiverContext,
+        req: StreamStatus,
+    ) -> Result<StreamStatus, ApiError> {
         if !req.status.is_known() {
-            return Err(ApiError::bad_request("status must be enabled, paused or disabled"));
+            return Err(ApiError::bad_request(
+                "status must be enabled, paused or disabled",
+            ));
         }
         let rec = self.owned(ctx, &req.stream_id).await?;
-        self.apply_status(rec, req.status.clone(), req.reason.clone()).await?;
+        self.apply_status(rec, req.status.clone(), req.reason.clone())
+            .await?;
         Ok(req)
     }
 
-    async fn apply_status(&self, mut rec: StreamRecord, status: StreamState, reason: Option<String>) -> Result<(), ApiError> {
+    async fn apply_status(
+        &self,
+        mut rec: StreamRecord,
+        status: StreamState,
+        reason: Option<String>,
+    ) -> Result<(), ApiError> {
         let id = rec.config.stream_id.clone();
         rec.status = status.clone();
         rec.reason = reason;
@@ -566,7 +615,11 @@ impl<S: StreamStore> Transmitter<S> {
     }
 
     /// Remove a subject (SSF 1.0 8.1.3.3). Answer with 204.
-    pub async fn remove_subject(&self, ctx: &ReceiverContext, req: RemoveSubjectRequest) -> Result<(), ApiError> {
+    pub async fn remove_subject(
+        &self,
+        ctx: &ReceiverContext,
+        req: RemoveSubjectRequest,
+    ) -> Result<(), ApiError> {
         Self::validate_subject(&req.subject)?;
         let mut rec = self.owned(ctx, &req.stream_id).await?;
         rec.subjects.retain(|s| *s != req.subject);
@@ -586,10 +639,10 @@ impl<S: StreamStore> Transmitter<S> {
     ) -> Result<PublishReport, ApiError> {
         let mut rec = self.owned(ctx, &req.stream_id).await?;
         let t = now();
-        if let (Some(min), Some(last)) = (self.opts.min_verification_interval, rec.last_verification) {
-            if t - last < min as i64 {
-                return Err(ApiError::new(429, "verification requested too frequently"));
-            }
+        if let (Some(min), Some(last)) = (self.opts.min_verification_interval, rec.last_verification)
+            && t - last < min as i64
+        {
+            return Err(ApiError::new(429, "verification requested too frequently"));
         }
         rec.last_verification = Some(t);
         let rec = self.touch(rec).await?;
@@ -621,7 +674,11 @@ impl<S: StreamStore> Transmitter<S> {
         let mut report = PublishReport::default();
         for rec in self.store.list(None).await? {
             if rec.status == StreamState::Disabled
-                || !rec.config.events_delivered.iter().any(|e| e == event.event_type())
+                || !rec
+                    .config
+                    .events_delivered
+                    .iter()
+                    .any(|e| e == event.event_type())
                 || !self.stream_wants_subject(&rec, subject)
             {
                 continue;
@@ -679,7 +736,11 @@ impl<S: StreamStore> Transmitter<S> {
                     return Dispatch::Failed(PushError::Transport("stream has no endpoint_url".into()));
                 };
                 match pusher
-                    .push(ep, rec.config.delivery.authorization_header.as_deref(), &queued.token)
+                    .push(
+                        ep,
+                        rec.config.delivery.authorization_header.as_deref(),
+                        &queued.token,
+                    )
                     .await
                 {
                     Ok(()) => Dispatch::Pushed,
@@ -705,11 +766,21 @@ impl<S: StreamStore> Transmitter<S> {
 
     /// Recent SET errors reported by the receiver (push 400 bodies and poll `setErrs`).
     pub fn delivery_errors(&self, stream_id: &str) -> Vec<(String, SetErrorResponse)> {
-        self.errors.lock().expect("error log").get(stream_id).cloned().unwrap_or_default()
+        self.errors
+            .lock()
+            .expect("error log")
+            .get(stream_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Handle a poll request (RFC 8936) for `stream_id`.
-    pub async fn poll(&self, ctx: &ReceiverContext, stream_id: &str, req: PollRequest) -> Result<PollResponse, ApiError> {
+    pub async fn poll(
+        &self,
+        ctx: &ReceiverContext,
+        stream_id: &str,
+        req: PollRequest,
+    ) -> Result<PollResponse, ApiError> {
         let rec = self.touch(self.owned(ctx, stream_id).await?).await?;
         if !rec.config.delivery.is_poll() {
             return Err(ApiError::bad_request("stream does not use poll delivery"));

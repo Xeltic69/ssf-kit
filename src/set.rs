@@ -198,9 +198,7 @@ impl SetError {
     /// RFC 8935 Section 2.4 error code for this failure.
     pub fn error_code(&self) -> SetErrorCode {
         match self {
-            SetError::UnknownKey(_) | SetError::BadSignature | SetError::Key(_) => {
-                SetErrorCode::InvalidKey
-            }
+            SetError::UnknownKey(_) | SetError::BadSignature | SetError::Key(_) => SetErrorCode::InvalidKey,
             SetError::InvalidIssuer(_) => SetErrorCode::InvalidIssuer,
             SetError::InvalidAudience => SetErrorCode::InvalidAudience,
             _ => SetErrorCode::InvalidRequest,
@@ -435,8 +433,7 @@ impl SetVerifier {
     /// Verify a compact SET.
     pub fn verify(&self, token: &str) -> Result<VerifiedSet, SetError> {
         let token = token.trim();
-        let header =
-            jsonwebtoken::decode_header(token).map_err(|e| SetError::Malformed(e.to_string()))?;
+        let header = jsonwebtoken::decode_header(token).map_err(|e| SetError::Malformed(e.to_string()))?;
         check_typ(&header)?;
         if !self.algorithms.contains(&header.alg) {
             return Err(SetError::AlgorithmNotAllowed(header.alg));
@@ -502,10 +499,10 @@ impl SetVerifier {
         if iat > now + self.leeway {
             return Err(SetError::IssuedInFuture);
         }
-        if let Some(max) = self.max_age {
-            if iat < now - max - self.leeway {
-                return Err(SetError::TooOld);
-            }
+        if let Some(max) = self.max_age
+            && iat < now - max - self.leeway
+        {
+            return Err(SetError::TooOld);
         }
         if claims.jti.as_deref().is_none_or(str::is_empty) {
             return Err(SetError::MissingClaim("jti"));
@@ -514,7 +511,9 @@ impl SetVerifier {
             return Err(SetError::MissingClaim("events"));
         }
         if claims.events.values().any(|v| !v.is_object()) {
-            return Err(SetError::Malformed("each event payload must be a JSON object".into()));
+            return Err(SetError::Malformed(
+                "each event payload must be a JSON object".into(),
+            ));
         }
         if self.require_sub_id && claims.sub_id.is_none() {
             return Err(SetError::MissingClaim("sub_id"));
@@ -542,8 +541,7 @@ fn check_typ(header: &Header) -> Result<(), SetError> {
 pub fn decode_unverified(token: &str) -> Result<(Header, Value), SetError> {
     use base64::Engine;
     let token = token.trim();
-    let header =
-        jsonwebtoken::decode_header(token).map_err(|e| SetError::Malformed(e.to_string()))?;
+    let header = jsonwebtoken::decode_header(token).map_err(|e| SetError::Malformed(e.to_string()))?;
     let payload_b64 = token
         .split('.')
         .nth(1)
@@ -582,7 +580,9 @@ mod tests {
     fn es256_and_rs256_round_trip() {
         let s = SetSigner::from_pem(Algorithm::ES256, EC_PRIV, Some("k1".into())).unwrap();
         let t = s.sign(&claims()).unwrap();
-        let v = verifier().with_pem(Algorithm::ES256, EC_PUB, Some("k1".into())).unwrap();
+        let v = verifier()
+            .with_pem(Algorithm::ES256, EC_PUB, Some("k1".into()))
+            .unwrap();
         let ok = v.verify(&t).unwrap();
         assert_eq!(ok.header.typ.as_deref(), Some(SET_TYP));
         assert!(matches!(ok.claims.event().unwrap(), SecEvent::SessionRevoked(_)));
@@ -607,9 +607,15 @@ mod tests {
         let t = good.sign(&claims()).unwrap();
         let mut v2 = v.clone();
         v2.issuer = "https://evil.example.com".into();
-        assert_eq!(v2.verify(&t).unwrap_err().error_code(), SetErrorCode::InvalidIssuer);
+        assert_eq!(
+            v2.verify(&t).unwrap_err().error_code(),
+            SetErrorCode::InvalidIssuer
+        );
         let v3 = v.clone().with_audience(["other"]);
-        assert_eq!(v3.verify(&t).unwrap_err().error_code(), SetErrorCode::InvalidAudience);
+        assert_eq!(
+            v3.verify(&t).unwrap_err().error_code(),
+            SetErrorCode::InvalidAudience
+        );
     }
 
     #[test]
@@ -619,14 +625,20 @@ mod tests {
         let t = s.sign(&c).unwrap();
         let v = verifier().with_hs256(b"secret").unwrap();
         v.verify(&t).unwrap();
-        assert!(matches!(verifier().verify(&t), Err(SetError::AlgorithmNotAllowed(_))));
+        assert!(matches!(
+            verifier().verify(&t),
+            Err(SetError::AlgorithmNotAllowed(_))
+        ));
 
         c.extra.insert("sub".into(), "x".into());
         let t = s.sign(&c).unwrap();
         assert!(matches!(v.verify(&t), Err(SetError::ForbiddenClaim("sub"))));
         let mut c = claims();
         c.extra.insert("exp".into(), 9999999999i64.into());
-        assert!(matches!(v.verify(&s.sign(&c).unwrap()), Err(SetError::ForbiddenClaim("exp"))));
+        assert!(matches!(
+            v.verify(&s.sign(&c).unwrap()),
+            Err(SetError::ForbiddenClaim("exp"))
+        ));
 
         let plain = jsonwebtoken::encode(
             &Header::new(Algorithm::HS256),
@@ -645,10 +657,16 @@ mod tests {
             .audience("https://rp.example.com")
             .event(&SecEvent::session_revoked(None))
             .build();
-        assert!(matches!(v.verify(&s.sign(&c).unwrap()), Err(SetError::MissingClaim("sub_id"))));
+        assert!(matches!(
+            v.verify(&s.sign(&c).unwrap()),
+            Err(SetError::MissingClaim("sub_id"))
+        ));
         let mut c = claims();
         c.iat = Some(now() + 3600);
-        assert!(matches!(v.verify(&s.sign(&c).unwrap()), Err(SetError::IssuedInFuture)));
+        assert!(matches!(
+            v.verify(&s.sign(&c).unwrap()),
+            Err(SetError::IssuedInFuture)
+        ));
         c.iat = Some(now() - 3600);
         let mut v2 = v.clone();
         v2.max_age = Some(600);

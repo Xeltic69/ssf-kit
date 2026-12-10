@@ -53,7 +53,12 @@ impl PushClient {
     }
 
     /// Deliver one SET (RFC 8935 2.1). Success is HTTP 202.
-    pub async fn push(&self, endpoint: &str, authorization: Option<&str>, set: &str) -> Result<(), PushError> {
+    pub async fn push(
+        &self,
+        endpoint: &str,
+        authorization: Option<&str>,
+        set: &str,
+    ) -> Result<(), PushError> {
         let mut req = self
             .http
             .post(endpoint)
@@ -64,7 +69,10 @@ impl PushClient {
         if let Some(a) = authorization {
             req = req.header(reqwest::header::AUTHORIZATION, a);
         }
-        let resp = req.send().await.map_err(|e| PushError::Transport(e.to_string()))?;
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| PushError::Transport(e.to_string()))?;
         let status = resp.status().as_u16();
         match status {
             202 => Ok(()),

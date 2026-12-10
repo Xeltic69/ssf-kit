@@ -55,7 +55,10 @@ impl PollClient {
         if resp.status().as_u16() != 200 {
             return Err(PollError::Http(resp.status().as_u16()));
         }
-        let body = resp.bytes().await.map_err(|e| PollError::Transport(e.to_string()))?;
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| PollError::Transport(e.to_string()))?;
         serde_json::from_slice(&body).map_err(|e| PollError::Decode(e.to_string()))
     }
 }
@@ -106,7 +109,11 @@ impl PollingReceiver {
     }
 
     /// Combined acknowledge-and-poll request (RFC 8936 2.4.3 / 2.4.4).
-    pub async fn poll(&mut self, max_events: Option<u32>, return_immediately: bool) -> Result<PollBatch, PollError> {
+    pub async fn poll(
+        &mut self,
+        max_events: Option<u32>,
+        return_immediately: bool,
+    ) -> Result<PollBatch, PollError> {
         let mut req = PollRequest {
             max_events,
             return_immediately: Some(return_immediately),

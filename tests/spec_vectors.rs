@@ -132,9 +132,7 @@ fn ssf_example_sets_pass_claim_checks() {
         let mut verifier = SetVerifier::new(v["iss"].as_str().unwrap());
         // SSF Figure 13 uses iat 15203800012 (year 2451); allow it as a spec erratum.
         verifier.leeway = i64::MAX / 4;
-        verifier
-            .check_claims(v)
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        verifier.check_claims(v).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 }
 

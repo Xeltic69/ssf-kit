@@ -82,7 +82,10 @@ pub struct ValidationOptions {
 }
 
 fn is_loopback(u: &Url) -> bool {
-    matches!(u.host_str(), Some("localhost") | Some("127.0.0.1") | Some("[::1]"))
+    matches!(
+        u.host_str(),
+        Some("localhost") | Some("127.0.0.1") | Some("[::1]")
+    )
 }
 
 impl TransmitterConfiguration {
@@ -90,7 +93,12 @@ impl TransmitterConfiguration {
     /// to retrieve the document (7.2.4: `issuer` MUST be identical to it).
     pub fn validate(&self, expected_issuer: Option<&str>, opts: &ValidationOptions) -> Vec<Finding> {
         let mut f = Vec::new();
-        let mut err = |m: String| f.push(Finding { error: true, message: m });
+        let mut err = |m: String| {
+            f.push(Finding {
+                error: true,
+                message: m,
+            })
+        };
         let https_ok = |u: &Url| u.scheme() == "https" || (opts.allow_insecure_localhost && is_loopback(u));
         match Url::parse(&self.issuer) {
             Err(e) => err(format!("issuer is not a URL: {e}")),
@@ -103,10 +111,13 @@ impl TransmitterConfiguration {
                 }
             }
         }
-        if let Some(exp) = expected_issuer {
-            if exp != self.issuer {
-                err(format!("issuer {:?} is not identical to the requested issuer {exp:?}", self.issuer));
-            }
+        if let Some(exp) = expected_issuer
+            && exp != self.issuer
+        {
+            err(format!(
+                "issuer {:?} is not identical to the requested issuer {exp:?}",
+                self.issuer
+            ));
         }
         let endpoints = [
             ("jwks_uri", &self.jwks_uri),
@@ -125,27 +136,43 @@ impl TransmitterConfiguration {
                 }
             }
         }
-        if let Some(ds) = &self.default_subjects {
-            if !ds.is_known() {
-                err(format!("default_subjects must be ALL or NONE, got {ds:?}"));
-            }
+        if let Some(ds) = &self.default_subjects
+            && !ds.is_known()
+        {
+            err(format!("default_subjects must be ALL or NONE, got {ds:?}"));
         }
         for (name, empty) in [
-            ("delivery_methods_supported", self.delivery_methods_supported.as_ref().is_some_and(Vec::is_empty)),
-            ("critical_subject_members", self.critical_subject_members.as_ref().is_some_and(Vec::is_empty)),
-            ("authorization_schemes", self.authorization_schemes.as_ref().is_some_and(Vec::is_empty)),
+            (
+                "delivery_methods_supported",
+                self.delivery_methods_supported
+                    .as_ref()
+                    .is_some_and(Vec::is_empty),
+            ),
+            (
+                "critical_subject_members",
+                self.critical_subject_members.as_ref().is_some_and(Vec::is_empty),
+            ),
+            (
+                "authorization_schemes",
+                self.authorization_schemes.as_ref().is_some_and(Vec::is_empty),
+            ),
         ] {
             if empty {
-                err(format!("{name}: claims with zero elements must be omitted (7.2.3)"));
+                err(format!(
+                    "{name}: claims with zero elements must be omitted (7.2.3)"
+                ));
             }
         }
-        if let Some(s) = &self.authorization_schemes {
-            if s.iter().any(|a| a.spec_urn.is_empty()) {
-                err("authorization_schemes: spec_urn is REQUIRED".into());
-            }
+        if let Some(s) = &self.authorization_schemes
+            && s.iter().any(|a| a.spec_urn.is_empty())
+        {
+            err("authorization_schemes: spec_urn is REQUIRED".into());
         }
         if self.delivery_methods_supported.is_none() {
-            f.push(Finding { error: false, message: "delivery_methods_supported is RECOMMENDED".into() });
+            f.push(Finding {
+                error: false,
+                message: "delivery_methods_supported is RECOMMENDED".into(),
+            });
         }
         if self.jwks_uri.is_none() {
             f.push(Finding {
@@ -156,8 +183,25 @@ impl TransmitterConfiguration {
         if self.spec_version.is_none() {
             f.push(Finding {
                 error: false,
-                message: "spec_version absent: transmitter is assumed to implement 1_0-ID1, not 1_0 final".into(),
+                message: "spec_version absent: transmitter is assumed to implement 1_0-ID1, not 1_0 final"
+                    .into(),
             });
+        }
+        if let Some(v) = self.spec_version.as_deref().filter(|v| *v != "1_0") {
+            f.push(Finding {
+                error: false,
+                message: format!(
+                    "spec_version {v:?}: transmitter implements a draft, not the 1_0 final spec"
+                ),
+            });
+        }
+        for m in self.delivery_methods_supported.iter().flatten() {
+            if m != DELIVERY_PUSH && m != DELIVERY_POLL {
+                f.push(Finding {
+                    error: false,
+                    message: format!("delivery method {m:?} is not defined by SSF 1.0 (6.1)"),
+                });
+            }
         }
         f
     }
@@ -181,15 +225,21 @@ mod tests {
     #[test]
     fn well_known_paths_match_spec_figures() {
         assert_eq!(
-            well_known_url("https://tr.example.com", WELL_KNOWN_SSF).unwrap().as_str(),
+            well_known_url("https://tr.example.com", WELL_KNOWN_SSF)
+                .unwrap()
+                .as_str(),
             "https://tr.example.com/.well-known/ssf-configuration"
         );
         assert_eq!(
-            well_known_url("https://tr.example.com/issuer1/", WELL_KNOWN_SSF).unwrap().as_str(),
+            well_known_url("https://tr.example.com/issuer1/", WELL_KNOWN_SSF)
+                .unwrap()
+                .as_str(),
             "https://tr.example.com/.well-known/ssf-configuration/issuer1"
         );
         assert_eq!(
-            well_known_url("https://risc-tr.example.com", WELL_KNOWN_RISC).unwrap().as_str(),
+            well_known_url("https://risc-tr.example.com", WELL_KNOWN_RISC)
+                .unwrap()
+                .as_str(),
             "https://risc-tr.example.com/.well-known/risc-configuration"
         );
     }
@@ -208,7 +258,9 @@ mod tests {
             issuer: "http://127.0.0.1:8080".into(),
             ..Default::default()
         };
-        let opts = ValidationOptions { allow_insecure_localhost: true };
+        let opts = ValidationOptions {
+            allow_insecure_localhost: true,
+        };
         assert!(local.validate(None, &opts).iter().all(|x| !x.error));
     }
 }
