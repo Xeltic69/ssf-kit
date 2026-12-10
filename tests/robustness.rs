@@ -164,4 +164,47 @@ proptest! {
             prop_assert_eq!(v.claims, claims);
         }
     }
+
+    /// Same tamper check for the asymmetric algorithms (RS256 and ES256, test keys from `tests/keys`).
+    #[test]
+    fn tampered_asymmetric_set_is_rejected(
+        idx in 0usize..600,
+        repl in prop::sample::select(vec!['A', 'x', '0', '-', '.', '_']),
+        use_rsa in any::<bool>(),
+    ) {
+        let (alg, private, public): (jsonwebtoken::Algorithm, &[u8], &[u8]) = if use_rsa {
+            (
+                jsonwebtoken::Algorithm::RS256,
+                include_bytes!("keys/rs256-private.pem"),
+                include_bytes!("keys/rs256-public.pem"),
+            )
+        } else {
+            (
+                jsonwebtoken::Algorithm::ES256,
+                include_bytes!("keys/es256-private.pem"),
+                include_bytes!("keys/es256-public.pem"),
+            )
+        };
+        let signer = SetSigner::from_pem(alg, private, None).unwrap();
+        let claims = SetBuilder::new("https://tr.example.com")
+            .audience("https://rp.example.com")
+            .subject(SubjectId::email("a@example.com"))
+            .event(&SecEvent::session_revoked(Some(1)))
+            .build();
+        let token = signer.sign(&claims).unwrap();
+        let verifier = SetVerifier::new("https://tr.example.com")
+            .with_audience(["https://rp.example.com"])
+            .with_pem(alg, public, None)
+            .unwrap();
+        prop_assert!(verifier.verify(&token).is_ok());
+        let mut chars: Vec<char> = token.chars().collect();
+        let i = idx % chars.len();
+        prop_assume!(chars[i] != repl);
+        chars[i] = repl;
+        let tampered: String = chars.into_iter().collect();
+        if let Ok(v) = verifier.verify(&tampered) {
+            // Only base64url padding bits (no change to the decoded bytes) may slip through.
+            prop_assert_eq!(v.claims, claims);
+        }
+    }
 }

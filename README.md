@@ -96,7 +96,9 @@ event type in `events_delivered`; stream not disabled), pushes it or queues it f
 while the stream is paused.
 
 To keep streams and queued SETs across restarts, replace `MemoryStore::new()` with
-`FileStore::open("ssf-store.json")?` (the file holds signed SETs; restrict its permissions).
+`FileStore::open("ssf-store.json")?` (the file holds signed SETs **and** the receivers' push credentials, i.e. each stream's
+`authorization_header`, in plaintext: on Unix it is created with mode `0600`; on other platforms restrict
+its permissions yourself. The parent directory must exist, and one file must not be shared by several processes).
 
 ## Quickstart: receiver
 
@@ -157,10 +159,13 @@ Exit codes: 0 valid, 1 invalid, 2 usage or I/O error. Generate a test key with
   CAEP session-revoked event via push and via poll (plus verification with `state`, pause/hold/enable,
   `setErrs` reporting, 401/404 handling).
 * **Persistence:** `tests/file_store.rs` restarts a transmitter on the same `FileStore` file and checks that
-  streams, unacknowledged poll SETs and acknowledgements survive, and that a corrupt file is never overwritten.
+  streams, unacknowledged poll SETs, held SETs and acknowledgements survive, that a corrupt, unknown-version or
+  unknown-field file is never overwritten, that a failed write is rolled back, that concurrent writers do not lose
+  data, and (on Unix) that the file is created with mode `0600`.
 * **Robustness:** `tests/robustness.rs` (property tests, 512 cases each) feeds random and spec-shaped JSON to
   all typed models and random/tampered tokens to the SET verifier: no panics, accepted values round-trip,
-  and every single-character change to a signed SET is rejected.
+  and every single-character change to a signed SET (HS256, RS256 and ES256) is rejected, except changes to
+  unused base64url padding bits that leave the decoded token identical.
 * **Public transmitters (fetched 2026-12-10 with `ssf config` / `ssf jwks`):**
 
   | Issuer | Result |
@@ -200,7 +205,8 @@ Where the specs leave room, `ssf-kit` does the following:
 
 * No JWE (encrypted SETs) and no unsigned (`alg: none`) SETs.
 * `MemoryStore` loses data on restart; `FileStore` (one JSON file, rewritten atomically after every change)
-  persists streams, poll queues and held SETs for single-process deployments. For several instances or
+  persists streams, poll queues and held SETs for single-process deployments (a failed write is reported
+  and rolled back; the file also contains push credentials, see above). For several instances or
   large queues implement `StreamStore` for a database.
 * `inactivity_timeout` is advertised but not enforced; no automatic stream expiry.
 * Authentication of management/poll requests is pluggable (`Authenticator`); only a static bearer-token

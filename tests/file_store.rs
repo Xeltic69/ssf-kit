@@ -4,9 +4,11 @@ use ssf_kit::config::DefaultSubjects;
 use ssf_kit::event::{SecEvent, uri};
 use ssf_kit::set::SetSigner;
 use ssf_kit::stream::StreamConfigRequest;
+use ssf_kit::stream::StreamConfiguration;
 use ssf_kit::subject::SubjectId;
 use ssf_kit::transmitter::{
-    FileStore, MemoryStore, ReceiverContext, StreamStore, Transmitter, TransmitterOptions,
+    FileStore, MemoryStore, QueuedSet, ReceiverContext, StreamRecord, StreamStore, Transmitter,
+    TransmitterOptions,
 };
 use ssf_kit::{Audience, delivery::PollRequest};
 
@@ -36,16 +38,67 @@ fn poll_now() -> PollRequest {
     }
 }
 
-fn temp_path(name: &str) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("ssf-kit-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join("store.json")
+/// A private temp directory that is removed when dropped.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("ssf-kit-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    fn path(&self) -> std::path::PathBuf {
+        self.0.join("store.json")
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn set(jti: &str) -> QueuedSet {
+    QueuedSet {
+        jti: jti.into(),
+        token: format!("token-{jti}"),
+        delivered_at: None,
+    }
+}
+
+fn record(id: &str, auth: Option<&str>) -> StreamRecord {
+    let mut config: StreamConfiguration = serde_json::from_value(serde_json::json!({
+        "stream_id": id,
+        "iss": ISS,
+        "aud": "https://rp.example.com",
+        "events_supported": [uri::SESSION_REVOKED],
+        "events_requested": [uri::SESSION_REVOKED],
+        "events_delivered": [uri::SESSION_REVOKED],
+        "delivery": {
+            "method": "urn:ietf:rfc:8935",
+            "endpoint_url": "https://rp.example.com/push"
+        }
+    }))
+    .unwrap();
+    config.delivery.authorization_header = auth.map(str::to_string);
+    StreamRecord {
+        config,
+        owner: "rp".into(),
+        status: ssf_kit::event::StreamState::Enabled,
+        reason: None,
+        subjects: vec![],
+        removed: vec![],
+        last_verification: None,
+        last_activity: 0,
+    }
 }
 
 #[tokio::test]
 async fn streams_and_queued_sets_survive_restart() {
-    let path = temp_path("restart");
-    let _ = std::fs::remove_file(&path);
+    let dir = TempDir::new("restart");
+    let path = dir.path();
     let stream_id;
     let jti;
     {
@@ -108,27 +161,176 @@ async fn streams_and_queued_sets_survive_restart() {
             .unwrap()
             .is_empty()
     );
-    assert!(!path.with_extension("json.tmp").exists());
+    assert_no_temp_files(&path);
 }
 
 #[tokio::test]
 async fn corrupt_or_unknown_version_file_is_an_error_and_not_overwritten() {
-    let path = temp_path("corrupt");
+    let dir = TempDir::new("corrupt");
+    let path = dir.path();
     std::fs::write(&path, b"{ not json").unwrap();
     assert!(FileStore::open(&path).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
     std::fs::write(&path, br#"{"version":99,"streams":[]}"#).unwrap();
     assert!(FileStore::open(&path).unwrap_err().0.contains("version"));
+    // A future version with a different shape is still reported as a version problem.
+    std::fs::write(&path, br#"{"version":2,"streams":{}}"#).unwrap();
+    let err = FileStore::open(&path).unwrap_err().0;
+    assert!(err.contains("unsupported store file version 2"), "{err}");
+    // Unknown fields are rejected instead of being silently dropped on the next rewrite.
+    std::fs::write(&path, br#"{"version":1,"streams":[],"extra":1}"#).unwrap();
+    assert!(FileStore::open(&path).unwrap_err().0.contains("extra"));
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        br#"{"version":1,"streams":[],"extra":1}"#
+    );
+}
+
+fn assert_no_temp_files(path: &std::path::Path) {
+    let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
 }
 
 #[tokio::test]
 async fn missing_file_starts_empty_and_matches_memory_store_behaviour() {
-    let path = temp_path("empty");
-    let _ = std::fs::remove_file(&path);
+    let dir = TempDir::new("empty");
+    let path = dir.path();
     let file = FileStore::open(&path).unwrap();
     let mem = MemoryStore::new();
     assert_eq!(file.list(None).await.unwrap(), mem.list(None).await.unwrap());
     assert!(!path.exists(), "no file is written before the first change");
     assert!(!file.delete("nope").await.unwrap());
     assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn held_sets_survive_restart_in_order() {
+    let dir = TempDir::new("held");
+    let path = dir.path();
+    {
+        let store = FileStore::open(&path).unwrap();
+        store.hold("s1", set("a")).await.unwrap();
+        store.hold("s1", set("b")).await.unwrap();
+        store.hold("s2", set("c")).await.unwrap();
+    }
+    let store = FileStore::open(&path).unwrap();
+    let held: Vec<_> = store
+        .take_held("s1")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.jti)
+        .collect();
+    assert_eq!(held, ["a", "b"]);
+    drop(store);
+    // Taking the held SETs was persisted: s1 is empty after another restart, s2 is untouched.
+    let store = FileStore::open(&path).unwrap();
+    assert!(store.take_held("s1").await.unwrap().is_empty());
+    assert_eq!(store.take_held("s2").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn open_rejects_a_missing_parent_directory() {
+    let dir = TempDir::new("noparent");
+    let path = dir.0.join("missing").join("store.json");
+    let err = FileStore::open(&path).unwrap_err().0;
+    assert!(err.contains("does not exist"), "{err}");
+}
+
+#[tokio::test]
+async fn failed_write_is_rolled_back_and_reported() {
+    let dir = TempDir::new("rollback");
+    let sub = dir.0.join("sub");
+    std::fs::create_dir(&sub).unwrap();
+    let path = sub.join("store.json");
+    let store = FileStore::open(&path).unwrap();
+    store.insert(record("ok", None)).await.unwrap();
+    store.enqueue("ok", set("kept")).await.unwrap();
+    // Make writes fail: the directory disappears.
+    std::fs::remove_dir_all(&sub).unwrap();
+    assert!(store.enqueue("ok", set("lost")).await.is_err());
+    assert!(store.insert(record("lost", None)).await.is_err());
+    assert!(store.get("lost").await.unwrap().is_none());
+    assert!(store.ack("ok", &["kept".to_string()]).await.is_err());
+    // The directory comes back: only changes that succeeded are persisted.
+    std::fs::create_dir(&sub).unwrap();
+    store.insert(record("later", None)).await.unwrap();
+    drop(store);
+    let reopened = FileStore::open(&path).unwrap();
+    let ids: Vec<_> = reopened
+        .list(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.config.stream_id)
+        .collect();
+    assert_eq!(ids, ["later", "ok"]);
+    let (queued, _) = reopened.fetch("ok", None, 10, 10).await.unwrap();
+    assert_eq!(
+        queued.iter().map(|s| s.jti.as_str()).collect::<Vec<_>>(),
+        ["kept"]
+    );
+    assert_no_temp_files(&path);
+}
+
+#[tokio::test]
+async fn deleting_an_unknown_stream_with_leftover_queues_persists_the_removal() {
+    let dir = TempDir::new("leftover");
+    let path = dir.path();
+    let store = FileStore::open(&path).unwrap();
+    store.enqueue("ghost", set("x")).await.unwrap();
+    store.hold("ghost", set("y")).await.unwrap();
+    assert!(!store.delete("ghost").await.unwrap());
+    drop(store);
+    let store = FileStore::open(&path).unwrap();
+    assert!(store.fetch("ghost", None, 10, 10).await.unwrap().0.is_empty());
+    assert!(store.take_held("ghost").await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_writers_never_lose_or_tear_data() {
+    let dir = TempDir::new("concurrent");
+    let path = dir.path();
+    let store = std::sync::Arc::new(FileStore::open(&path).unwrap());
+    let mut tasks = Vec::new();
+    for i in 0..32 {
+        let store = store.clone();
+        tasks.push(tokio::spawn(async move {
+            store.enqueue("s", set(&format!("j{i}"))).await.unwrap();
+            store.insert(record(&format!("stream{i}"), None)).await.unwrap();
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    drop(store);
+    let store = FileStore::open(&path).unwrap();
+    assert_eq!(store.list(None).await.unwrap().len(), 32);
+    let (queued, _) = store.fetch("s", None, 10, 10).await.unwrap();
+    assert_eq!(queued.len(), 32);
+    assert_no_temp_files(&path);
+}
+
+#[tokio::test]
+async fn push_credentials_are_stored_but_the_file_is_owner_only_on_unix() {
+    let dir = TempDir::new("perms");
+    let path = dir.path();
+    let store = FileStore::open(&path).unwrap();
+    store.insert(record("p", Some("Bearer s3cret"))).await.unwrap();
+    // Documented behaviour: the file holds the push authorization header.
+    assert!(std::fs::read_to_string(&path).unwrap().contains("Bearer s3cret"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // Still owner-only after a rewrite.
+        store.update(record("p", Some("Bearer other"))).await.unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }

@@ -3,6 +3,25 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow SemVer.
 
+## [0.2.1] - 2026-12-10
+
+### Security
+- `FileStore` creates its file (and temp file) with mode `0600` on Unix. The file contains each stream's
+  push `authorization_header`; the README and API docs now say so explicitly.
+
+### Fixed
+- `FileStore`: a failed write is rolled back, so a later successful write no longer persists a change the
+  caller was told had failed. Mutations are serialised, so every written snapshot is consistent.
+- `FileStore`: removing leftover queues/held SETs of an unknown stream is persisted.
+- `FileStore::open` fails early if the parent directory does not exist, reports an unsupported `version`
+  even when the file has a different shape, and rejects unknown fields instead of dropping them on rewrite.
+- Temp file names are unique per write (no clash between processes), removed after a failed write, and the
+  directory is fsynced after the rename on Unix.
+
+### Tests
+- Held SETs across restart, rollback, concurrent writers, leftover queues, permissions, version/shape
+  detection, RS256/ES256 tamper property test; temp dirs are cleaned up.
+
 ## [0.2.0] - 2026-12-10
 
 ### Added

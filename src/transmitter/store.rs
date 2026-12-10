@@ -113,21 +113,35 @@ impl MemoryStore {
     }
 
     fn from_snapshot(snap: Snapshot) -> Result<Self, StoreError> {
+        let store = Self::new();
+        store.restore(snap)?;
+        Ok(store)
+    }
+
+    /// Replace the whole state with `snap` (used to roll back a change that could not be persisted).
+    fn restore(&self, snap: Snapshot) -> Result<(), StoreError> {
         if snap.version != SNAPSHOT_VERSION {
             return Err(StoreError(format!(
                 "unsupported store file version {} (expected {SNAPSHOT_VERSION})",
                 snap.version
             )));
         }
-        let store = Self::new();
-        *lock(&store.streams)? = snap
+        *lock(&self.streams)? = snap
             .streams
             .into_iter()
             .map(|r| (r.config.stream_id.clone(), r))
             .collect();
-        *lock(&store.queues)? = snap.queues.into_iter().map(|(k, q)| (k, q.into())).collect();
-        *lock(&store.held)? = snap.held;
-        Ok(store)
+        *lock(&self.queues)? = snap.queues.into_iter().map(|(k, q)| (k, q.into())).collect();
+        *lock(&self.held)? = snap.held;
+        Ok(())
+    }
+
+    /// Delete a stream and its queues. Returns `(stream_existed, anything_removed)`.
+    fn delete_all(&self, stream_id: &str) -> Result<(bool, bool), StoreError> {
+        let had_queue = lock(&self.queues)?.remove(stream_id).is_some();
+        let had_held = lock(&self.held)?.remove(stream_id).is_some();
+        let existed = lock(&self.streams)?.remove(stream_id).is_some();
+        Ok((existed, existed || had_queue || had_held))
     }
 }
 
@@ -135,6 +149,7 @@ const SNAPSHOT_VERSION: u32 = 1;
 
 /// On-disk representation used by [`FileStore`].
 #[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Snapshot {
     version: u32,
     streams: Vec<StreamRecord>,
@@ -147,40 +162,76 @@ struct Snapshot {
 /// File-backed [`StreamStore`]: streams, poll queues and held SETs survive restarts.
 ///
 /// The whole state is kept in memory (a [`MemoryStore`]) and written to one JSON file after
-/// every change: the data is serialised to `<path>.tmp`, flushed to disk and then renamed over
-/// the target, so a crash leaves either the old or the new file, never a torn one. Intended for
-/// single-process deployments with modest numbers of streams and queued SETs; for anything else
-/// implement [`StreamStore`] for a database. File I/O is blocking and short; it runs inside the
-/// async methods while holding a lock. If a write fails the error is returned to the caller, but
-/// the in-memory state already contains the change (the next successful write persists it).
+/// every change: the data is serialised to a uniquely named temporary file next to the target,
+/// flushed to disk, renamed over the target and (on Unix) the directory is flushed too, so a
+/// crash leaves either the old or the new file, never a torn one. Intended for single-process
+/// deployments with modest numbers of streams and queued SETs; for anything else implement
+/// [`StreamStore`] for a database. Do not point two processes at the same file: the last writer
+/// wins and changes of the other process are lost. File I/O is blocking and short.
 ///
-/// The file contains queued signed SETs, so give it restrictive permissions.
+/// Mutations are serialised by a lock, so the snapshot that is written is always consistent. If a
+/// write fails, the error is returned to the caller and the in-memory state is rolled back to what
+/// it was before the call, so a later successful write never persists a change the caller was
+/// told had failed.
+///
+/// **The file contains secrets**: queued signed SETs and the stream configurations, including the
+/// push `authorization_header` the receiver supplied. On Unix it is created with mode `0600`;
+/// on other platforms restrict access to it yourself (for example through the directory ACL).
 #[derive(Debug)]
 pub struct FileStore {
     path: PathBuf,
     inner: MemoryStore,
-    write_lock: Mutex<()>,
+    write_lock: tokio::sync::Mutex<()>,
 }
 
 impl FileStore {
     /// Open the store at `path`, loading existing data, or start empty if the file does not exist
-    /// (the file is created on the first change). A file that cannot be parsed is an error and is
+    /// (the file is created on the first change). The parent directory must exist. A file that
+    /// cannot be parsed, has an unsupported `version` or has unknown fields is an error and is
     /// never overwritten.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
         let path = path.as_ref().to_path_buf();
         let inner = match std::fs::read(&path) {
             Ok(bytes) => {
-                let snap: Snapshot = serde_json::from_slice(&bytes)
+                let value: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|e| StoreError(format!("cannot parse {}: {e}", path.display())))?;
+                // Check the version first: a future format may have a different shape.
+                match value.get("version").and_then(|v| v.as_u64()) {
+                    Some(v) if v == u64::from(SNAPSHOT_VERSION) => {}
+                    Some(v) => {
+                        return Err(StoreError(format!(
+                            "unsupported store file version {v} in {} (expected {SNAPSHOT_VERSION})",
+                            path.display()
+                        )));
+                    }
+                    None => {
+                        return Err(StoreError(format!(
+                            "cannot parse {}: missing numeric \"version\"",
+                            path.display()
+                        )));
+                    }
+                }
+                let snap: Snapshot = serde_json::from_value(value)
                     .map_err(|e| StoreError(format!("cannot parse {}: {e}", path.display())))?;
                 MemoryStore::from_snapshot(snap)?
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => MemoryStore::new(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let dir = parent_dir(&path);
+                if !dir.is_dir() {
+                    return Err(StoreError(format!(
+                        "cannot use {}: directory {} does not exist",
+                        path.display(),
+                        dir.display()
+                    )));
+                }
+                MemoryStore::new()
+            }
             Err(e) => return Err(StoreError(format!("cannot read {}: {e}", path.display()))),
         };
         Ok(Self {
             path,
             inner,
-            write_lock: Mutex::new(()),
+            write_lock: tokio::sync::Mutex::new(()),
         })
     }
 
@@ -189,27 +240,76 @@ impl FileStore {
         &self.path
     }
 
+    /// Write the current state; on failure restore `before` so memory matches the disk again.
+    fn commit(&self, before: Snapshot) -> Result<(), StoreError> {
+        match self.persist() {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.inner.restore(before)?;
+                Err(e)
+            }
+        }
+    }
+
     fn persist(&self) -> Result<(), StoreError> {
         use std::io::Write;
-        let _guard = lock(&self.write_lock)?;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
         let bytes = serde_json::to_vec_pretty(&self.inner.snapshot()?)
             .map_err(|e| StoreError(format!("cannot serialise store: {e}")))?;
         let mut tmp = self.path.clone().into_os_string();
-        tmp.push(".tmp");
+        tmp.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         let tmp = PathBuf::from(tmp);
         let io = |what: &str, e: std::io::Error| StoreError(format!("{what} {}: {e}", self.path.display()));
-        let mut f = std::fs::File::create(&tmp).map_err(|e| io("cannot write", e))?;
-        f.write_all(&bytes).map_err(|e| io("cannot write", e))?;
-        f.sync_all().map_err(|e| io("cannot sync", e))?;
-        drop(f);
-        std::fs::rename(&tmp, &self.path).map_err(|e| io("cannot replace", e))
+        let result = (|| {
+            let mut f = create_private(&tmp).map_err(|e| io("cannot write", e))?;
+            f.write_all(&bytes).map_err(|e| io("cannot write", e))?;
+            f.sync_all().map_err(|e| io("cannot sync", e))?;
+            drop(f);
+            std::fs::rename(&tmp, &self.path).map_err(|e| io("cannot replace", e))
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return result;
+        }
+        // Make the rename itself durable (directories cannot be opened for syncing on Windows).
+        #[cfg(unix)]
+        if let Ok(dir) = std::fs::File::open(parent_dir(&self.path)) {
+            dir.sync_all().map_err(|e| io("cannot sync directory of", e))?;
+        }
+        Ok(())
     }
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+/// Create (truncate) a file readable and writable by the owner only on Unix.
+fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
 }
 
 impl StreamStore for FileStore {
     async fn insert(&self, rec: StreamRecord) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let before = self.inner.snapshot()?;
         self.inner.insert(rec).await?;
-        self.persist()
+        self.commit(before)
     }
 
     async fn get(&self, stream_id: &str) -> Result<Option<StreamRecord>, StoreError> {
@@ -221,21 +321,27 @@ impl StreamStore for FileStore {
     }
 
     async fn update(&self, rec: StreamRecord) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let before = self.inner.snapshot()?;
         self.inner.update(rec).await?;
-        self.persist()
+        self.commit(before)
     }
 
     async fn delete(&self, stream_id: &str) -> Result<bool, StoreError> {
-        let existed = self.inner.delete(stream_id).await?;
-        if existed {
-            self.persist()?;
+        let _guard = self.write_lock.lock().await;
+        let before = self.inner.snapshot()?;
+        let (existed, changed) = self.inner.delete_all(stream_id)?;
+        if changed {
+            self.commit(before)?;
         }
         Ok(existed)
     }
 
     async fn enqueue(&self, stream_id: &str, set: QueuedSet) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let before = self.inner.snapshot()?;
         self.inner.enqueue(stream_id, set).await?;
-        self.persist()
+        self.commit(before)
     }
 
     async fn fetch(
@@ -245,27 +351,35 @@ impl StreamStore for FileStore {
         now: i64,
         redeliver_before: i64,
     ) -> Result<(Vec<QueuedSet>, bool), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let before = self.inner.snapshot()?;
         let out = self.inner.fetch(stream_id, max, now, redeliver_before).await?;
         if !out.0.is_empty() {
-            self.persist()?;
+            self.commit(before)?;
         }
         Ok(out)
     }
 
     async fn ack(&self, stream_id: &str, jtis: &[String]) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let before = self.inner.snapshot()?;
         self.inner.ack(stream_id, jtis).await?;
-        self.persist()
+        self.commit(before)
     }
 
     async fn hold(&self, stream_id: &str, set: QueuedSet) -> Result<(), StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let before = self.inner.snapshot()?;
         self.inner.hold(stream_id, set).await?;
-        self.persist()
+        self.commit(before)
     }
 
     async fn take_held(&self, stream_id: &str) -> Result<Vec<QueuedSet>, StoreError> {
+        let _guard = self.write_lock.lock().await;
+        let before = self.inner.snapshot()?;
         let held = self.inner.take_held(stream_id).await?;
         if !held.is_empty() {
-            self.persist()?;
+            self.commit(before)?;
         }
         Ok(held)
     }
@@ -311,9 +425,7 @@ impl StreamStore for MemoryStore {
     }
 
     async fn delete(&self, stream_id: &str) -> Result<bool, StoreError> {
-        lock(&self.queues)?.remove(stream_id);
-        lock(&self.held)?.remove(stream_id);
-        Ok(lock(&self.streams)?.remove(stream_id).is_some())
+        Ok(self.delete_all(stream_id)?.0)
     }
 
     async fn enqueue(&self, stream_id: &str, set: QueuedSet) -> Result<(), StoreError> {
