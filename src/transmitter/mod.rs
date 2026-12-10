@@ -169,8 +169,11 @@ pub struct TransmitterOptions {
     pub default_subjects: DefaultSubjects,
     /// Minimum seconds between verification requests (answered with 429).
     pub min_verification_interval: Option<u64>,
-    /// Advertised `inactivity_timeout` (not enforced by the engine).
+    /// `inactivity_timeout` in seconds given to new streams (SSF 1.0 8.1.1). Enforced by
+    /// [`Transmitter::expire_inactive`], which the application calls periodically.
     pub inactivity_timeout: Option<u64>,
+    /// What [`Transmitter::expire_inactive`] does with an inactive stream (default: pause).
+    pub inactivity_action: InactivityAction,
     pub critical_subject_members: Option<Vec<String>>,
     pub authorization_schemes: Option<Vec<AuthorizationScheme>>,
     /// How long a poll without `returnImmediately: true` waits for SETs.
@@ -182,6 +185,37 @@ pub struct TransmitterOptions {
     pub endpoint_policy: EndpointPolicy,
     /// Maximum number of concurrent push deliveries in one `publish` call.
     pub max_concurrent_pushes: usize,
+    /// Keep SETs whose push failed with a retryable error (transport error, 5xx, 408, 429,
+    /// after the pusher's own retries) in the stream's held queue, so that
+    /// [`Transmitter::retry_retained`] or re-enabling the stream delivers them later
+    /// (default: true). With a [`FileStore`] they survive restarts.
+    pub retain_failed_pushes: bool,
+}
+
+/// What [`Transmitter::expire_inactive`] does with a stream whose `inactivity_timeout`
+/// elapsed without eligible receiver activity (SSF 1.0 8.1.1 allows pause, disable or delete).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InactivityAction {
+    /// Pause the stream (events are held); the receiver can re-enable it.
+    #[default]
+    Pause,
+    /// Disable the stream (events are dropped).
+    Disable,
+    /// Delete the stream and its queues. No stream-updated event is sent.
+    Delete,
+}
+
+/// Outcome of [`Transmitter::expire_inactive`].
+#[derive(Debug, Default)]
+pub struct InactivityReport {
+    /// Streams paused because of inactivity.
+    pub paused: Vec<String>,
+    /// Streams disabled because of inactivity.
+    pub disabled: Vec<String>,
+    /// Streams deleted because of inactivity.
+    pub deleted: Vec<String>,
+    /// Delivery of the stream-updated events sent before pausing/disabling.
+    pub events: PublishReport,
 }
 
 impl TransmitterOptions {
@@ -204,12 +238,14 @@ impl TransmitterOptions {
             default_subjects: DefaultSubjects::None,
             min_verification_interval: Some(60),
             inactivity_timeout: None,
+            inactivity_action: InactivityAction::Pause,
             critical_subject_members: None,
             authorization_schemes: None,
             long_poll_timeout: Duration::from_secs(30),
             redelivery_after_secs: 60,
             endpoint_policy: EndpointPolicy::strict(),
             max_concurrent_pushes: 16,
+            retain_failed_pushes: true,
         }
     }
 }
@@ -225,6 +261,9 @@ pub struct PublishReport {
     pub held: Vec<(String, String)>,
     /// (stream_id, error) push failures.
     pub failed: Vec<(String, PushError)>,
+    /// (stream_id, jti) of failed pushes kept for a later retry
+    /// (see [`TransmitterOptions::retain_failed_pushes`]); these are also in `failed`.
+    pub retained: Vec<(String, String)>,
 }
 
 /// The transmitter engine.
@@ -526,7 +565,8 @@ impl<S: StreamStore> Transmitter<S> {
                 "status must be enabled, paused or disabled",
             ));
         }
-        let rec = self.owned(ctx, &req.stream_id).await?;
+        let mut rec = self.owned(ctx, &req.stream_id).await?;
+        rec.last_activity = now();
         self.apply_status(rec, req.status.clone(), req.reason.clone())
             .await?;
         Ok(req)
@@ -541,7 +581,7 @@ impl<S: StreamStore> Transmitter<S> {
         let id = rec.config.stream_id.clone();
         rec.status = status.clone();
         rec.reason = reason;
-        let rec = self.touch(rec).await?;
+        self.store.update(rec.clone()).await?;
         match status {
             StreamState::Enabled => {
                 for held in self.store.take_held(&id).await? {
@@ -722,6 +762,117 @@ impl<S: StreamStore> Transmitter<S> {
         Ok(report)
     }
 
+    /// Retry SETs kept after failed pushes (see [`TransmitterOptions::retain_failed_pushes`])
+    /// for every enabled push stream, oldest first. Per stream, the first SET that fails
+    /// again with a retryable error stops the attempt and it and all later SETs stay kept
+    /// in order; SETs the receiver rejects are dropped (and recorded in
+    /// [`Self::delivery_errors`]). Call this periodically, e.g. from a `tokio::time::interval`.
+    pub async fn retry_retained(&self) -> Result<PublishReport, ApiError> {
+        let mut report = PublishReport::default();
+        let streams: Vec<StreamRecord> = self
+            .store
+            .list(None)
+            .await?
+            .into_iter()
+            .filter(|r| r.status == StreamState::Enabled && !r.config.delivery.is_poll())
+            .collect();
+        let results: Vec<Vec<(String, String, Dispatch)>> = futures_util::stream::iter(streams)
+            .map(|rec| async move { self.retry_stream(&rec).await })
+            .buffer_unordered(self.opts.max_concurrent_pushes.max(1))
+            .collect()
+            .await;
+        for (stream_id, jti, d) in results.into_iter().flatten() {
+            d.record(&stream_id, jti, &mut report);
+        }
+        Ok(report)
+    }
+
+    async fn retry_stream(&self, rec: &StreamRecord) -> Vec<(String, String, Dispatch)> {
+        let id = rec.config.stream_id.clone();
+        let mut out = Vec::new();
+        let held = match self.store.take_held(&id).await {
+            Ok(h) => h,
+            Err(e) => {
+                out.push((
+                    id,
+                    String::new(),
+                    Dispatch::Failed(PushError::Transport(e.to_string()), false),
+                ));
+                return out;
+            }
+        };
+        let mut rest = held.into_iter();
+        while let Some(set) = rest.next() {
+            let jti = set.jti.clone();
+            let d = self.dispatch(rec, set.jti, set.token).await;
+            let stop = matches!(d, Dispatch::Failed(_, true));
+            out.push((id.clone(), jti, d));
+            if stop {
+                // The receiver is still unreachable: keep the remaining SETs in order.
+                for later in rest.by_ref() {
+                    let jti = later.jti.clone();
+                    if let Err(e) = self.store.hold(&id, later).await {
+                        out.push((
+                            id.clone(),
+                            jti,
+                            Dispatch::Failed(PushError::Transport(e.to_string()), false),
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Enforce `inactivity_timeout` (SSF 1.0 8.1.1) using the current time; see
+    /// [`Self::expire_inactive_at`]. Call this periodically, e.g. once a minute.
+    pub async fn expire_inactive(&self) -> Result<InactivityReport, ApiError> {
+        self.expire_inactive_at(now()).await
+    }
+
+    /// Enforce `inactivity_timeout` (SSF 1.0 8.1.1) as of UNIX time `now`.
+    ///
+    /// A stream with an `inactivity_timeout` whose last eligible receiver activity is at
+    /// least that many seconds before `now` gets [`TransmitterOptions::inactivity_action`].
+    /// Eligible activity (which restarts the counter) is any stream management call that
+    /// references the stream (read/update/replace configuration, read/update status,
+    /// add/remove subject, verification) and, for poll streams, polling. Pausing or
+    /// disabling sends a stream-updated event first, as the spec requires; streams that are
+    /// already paused (for `Pause`) or disabled (for `Pause`/`Disable`) are left alone.
+    pub async fn expire_inactive_at(&self, now: i64) -> Result<InactivityReport, ApiError> {
+        let mut report = InactivityReport::default();
+        for rec in self.store.list(None).await? {
+            let Some(timeout) = rec.config.inactivity_timeout else {
+                continue;
+            };
+            let idle = now.saturating_sub(rec.last_activity);
+            if idle < 0 || (idle as u64) < timeout {
+                continue;
+            }
+            let id = rec.config.stream_id.clone();
+            let reason = Some(format!("inactivity timeout of {timeout} s elapsed"));
+            match self.opts.inactivity_action {
+                InactivityAction::Pause if rec.status == StreamState::Enabled => {
+                    let r = self.set_status(&id, StreamState::Paused, reason).await?;
+                    merge(&mut report.events, r);
+                    report.paused.push(id);
+                }
+                InactivityAction::Disable if rec.status != StreamState::Disabled => {
+                    let r = self.set_status(&id, StreamState::Disabled, reason).await?;
+                    merge(&mut report.events, r);
+                    report.disabled.push(id);
+                }
+                InactivityAction::Delete => {
+                    self.store.delete(&id).await?;
+                    self.notify.lock().expect("notify map").remove(&id);
+                    report.deleted.push(id);
+                }
+                _ => {}
+            }
+        }
+        Ok(report)
+    }
+
     fn notifier(&self, stream_id: &str) -> Arc<Notify> {
         self.notify
             .lock()
@@ -742,21 +893,27 @@ impl<S: StreamStore> Transmitter<S> {
             StreamState::Disabled => Dispatch::Dropped,
             StreamState::Paused => match self.store.hold(id, queued).await {
                 Ok(()) => Dispatch::Held,
-                Err(e) => Dispatch::Failed(PushError::Transport(e.to_string())),
+                Err(e) => Dispatch::Failed(PushError::Transport(e.to_string()), false),
             },
             _ if rec.config.delivery.is_poll() => match self.store.enqueue(id, queued).await {
                 Ok(()) => {
                     self.notifier(id).notify_waiters();
                     Dispatch::Queued
                 }
-                Err(e) => Dispatch::Failed(PushError::Transport(e.to_string())),
+                Err(e) => Dispatch::Failed(PushError::Transport(e.to_string()), false),
             },
             _ => {
                 let Some(pusher) = &self.pusher else {
-                    return Dispatch::Failed(PushError::Transport("no push transport configured".into()));
+                    return Dispatch::Failed(
+                        PushError::Transport("no push transport configured".into()),
+                        false,
+                    );
                 };
                 let Some(ep) = rec.config.delivery.endpoint_url.as_deref() else {
-                    return Dispatch::Failed(PushError::Transport("stream has no endpoint_url".into()));
+                    return Dispatch::Failed(
+                        PushError::Transport("stream has no endpoint_url".into()),
+                        false,
+                    );
                 };
                 match pusher
                     .push(
@@ -771,7 +928,10 @@ impl<S: StreamStore> Transmitter<S> {
                         if let PushError::Rejected(r) = &e {
                             self.record_error(id, &queued.jti, r.clone());
                         }
-                        Dispatch::Failed(e)
+                        let retained = self.opts.retain_failed_pushes
+                            && e.is_retryable()
+                            && self.store.hold(id, queued).await.is_ok();
+                        Dispatch::Failed(e, retained)
                     }
                 }
             }
@@ -847,12 +1007,21 @@ impl<S: StreamStore> Transmitter<S> {
     }
 }
 
+fn merge(into: &mut PublishReport, from: PublishReport) {
+    into.pushed.extend(from.pushed);
+    into.queued.extend(from.queued);
+    into.held.extend(from.held);
+    into.failed.extend(from.failed);
+    into.retained.extend(from.retained);
+}
+
 enum Dispatch {
     Pushed,
     Queued,
     Held,
     Dropped,
-    Failed(PushError),
+    /// The boolean says whether the SET was kept for a retry.
+    Failed(PushError, bool),
 }
 
 impl Dispatch {
@@ -863,7 +1032,12 @@ impl Dispatch {
             Dispatch::Queued => r.queued.push((id, jti)),
             Dispatch::Held => r.held.push((id, jti)),
             Dispatch::Dropped => {}
-            Dispatch::Failed(e) => r.failed.push((id, e)),
+            Dispatch::Failed(e, retained) => {
+                if retained {
+                    r.retained.push((id.clone(), jti));
+                }
+                r.failed.push((id, e));
+            }
         }
     }
 }

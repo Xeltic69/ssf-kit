@@ -509,3 +509,280 @@ async fn default_min_verification_interval_is_60s() {
         429
     );
 }
+
+// --- inactivity_timeout enforcement (SSF 1.0 8.1.1) ---
+
+fn inactive_opts(action: InactivityAction) -> TransmitterOptions {
+    let mut o = TransmitterOptions::new(ISS);
+    o.inactivity_timeout = Some(100);
+    o.inactivity_action = action;
+    o
+}
+
+async fn backdate(t: &Transmitter<MemoryStore>, id: &str, secs: i64) -> i64 {
+    let mut rec = t.store().get(id).await.unwrap().unwrap();
+    rec.last_activity -= secs;
+    let at = rec.last_activity;
+    t.store().update(rec).await.unwrap();
+    at
+}
+
+#[tokio::test]
+async fn inactivity_pauses_after_timeout_and_sends_stream_updated() {
+    let p = Arc::new(RecordingPusher::default());
+    let t = engine(p.clone(), inactive_opts(InactivityAction::Pause));
+    let c = t.create_stream(&ctx("a"), push_req(&[])).await.unwrap();
+    assert_eq!(c.inactivity_timeout, Some(100));
+    let last = t.store().get(&c.stream_id).await.unwrap().unwrap().last_activity;
+
+    let r = t.expire_inactive_at(last + 99).await.unwrap();
+    assert!(r.paused.is_empty() && r.events.pushed.is_empty());
+
+    let r = t.expire_inactive_at(last + 100).await.unwrap();
+    assert_eq!(r.paused, vec![c.stream_id.clone()]);
+    assert_eq!(r.events.pushed.len(), 1);
+    let token = p.sent.lock().unwrap()[0].1.clone();
+    let set = SetVerifier::new(ISS)
+        .with_hs256(b"k")
+        .unwrap()
+        .verify(&token)
+        .unwrap();
+    match set.claims.event().unwrap() {
+        SecEvent::StreamUpdated(u) => {
+            assert_eq!(u.status.0, StreamState::Paused);
+            assert!(u.reason.unwrap().contains("inactivity"));
+        }
+        other => panic!("unexpected event {other:?}"),
+    }
+    let rec = t.store().get(&c.stream_id).await.unwrap().unwrap();
+    assert_eq!(rec.status, StreamState::Paused);
+    // The transmitter-initiated change is not receiver activity.
+    assert_eq!(rec.last_activity, last);
+
+    // Already paused: nothing happens again.
+    let r = t.expire_inactive_at(last + 1000).await.unwrap();
+    assert!(r.paused.is_empty());
+    assert_eq!(p.sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn inactivity_counter_restarts_on_receiver_activity() {
+    let t = engine(Arc::default(), inactive_opts(InactivityAction::Pause));
+    let poll = t
+        .create_stream(&ctx("a"), StreamConfigRequest::default())
+        .await
+        .unwrap();
+    let push = t.create_stream(&ctx("a"), push_req(&[])).await.unwrap();
+    let idle = t.create_stream(&ctx("a"), push_req(&[])).await.unwrap();
+    for id in [&poll.stream_id, &push.stream_id, &idle.stream_id] {
+        backdate(&t, id, 500).await;
+    }
+    // Poll stream: polling is activity.
+    t.poll(
+        &ctx("a"),
+        &poll.stream_id,
+        PollRequest {
+            return_immediately: Some(true),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    // Push stream: a management call referencing the stream is activity.
+    t.get_status(&ctx("a"), &push.stream_id).await.unwrap();
+
+    let r = t.expire_inactive().await.unwrap();
+    assert_eq!(r.paused, vec![idle.stream_id.clone()]);
+
+    // A receiver re-enabling the stream restarts the counter too.
+    t.update_status(
+        &ctx("a"),
+        StreamStatus {
+            stream_id: idle.stream_id.clone(),
+            status: StreamState::Enabled,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(t.expire_inactive().await.unwrap().paused.is_empty());
+}
+
+#[tokio::test]
+async fn inactivity_disable_and_delete_actions() {
+    let p = Arc::new(RecordingPusher::default());
+    let t = engine(p.clone(), inactive_opts(InactivityAction::Disable));
+    let c = t.create_stream(&ctx("a"), push_req(&[])).await.unwrap();
+    let last = backdate(&t, &c.stream_id, 0).await;
+    let r = t.expire_inactive_at(last + 100).await.unwrap();
+    assert_eq!(r.disabled, vec![c.stream_id.clone()]);
+    assert_eq!(
+        r.events.pushed.len(),
+        1,
+        "stream-updated is sent before disabling"
+    );
+    assert_eq!(
+        t.store().get(&c.stream_id).await.unwrap().unwrap().status,
+        StreamState::Disabled
+    );
+    assert!(
+        t.expire_inactive_at(last + 500)
+            .await
+            .unwrap()
+            .disabled
+            .is_empty()
+    );
+
+    let p = Arc::new(RecordingPusher::default());
+    let t = engine(p.clone(), inactive_opts(InactivityAction::Delete));
+    let c = t.create_stream(&ctx("a"), push_req(&[])).await.unwrap();
+    let last = backdate(&t, &c.stream_id, 0).await;
+    let r = t.expire_inactive_at(last + 100).await.unwrap();
+    assert_eq!(r.deleted, vec![c.stream_id.clone()]);
+    assert!(t.store().get(&c.stream_id).await.unwrap().is_none());
+    assert!(p.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn streams_without_inactivity_timeout_never_expire() {
+    let t = engine(Arc::default(), TransmitterOptions::new(ISS));
+    let c = t.create_stream(&ctx("a"), push_req(&[])).await.unwrap();
+    assert_eq!(c.inactivity_timeout, None);
+    let r = t.expire_inactive_at(i64::MAX).await.unwrap();
+    assert!(r.paused.is_empty() && r.disabled.is_empty() && r.deleted.is_empty());
+}
+
+// --- retained failed pushes ---
+
+#[derive(Default)]
+struct FlakyPusher {
+    down: std::sync::atomic::AtomicBool,
+    sent: StdMutex<Vec<String>>,
+}
+
+impl SetPusher for FlakyPusher {
+    fn push<'a>(
+        &'a self,
+        _e: &'a str,
+        _a: Option<&'a str>,
+        set: &'a str,
+    ) -> BoxFuture<'a, Result<(), PushError>> {
+        Box::pin(async move {
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(PushError::Http(503));
+            }
+            self.sent.lock().unwrap().push(set.to_string());
+            Ok(())
+        })
+    }
+}
+
+fn flaky_engine(p: Arc<FlakyPusher>, retain: bool) -> Transmitter<MemoryStore> {
+    let mut o = TransmitterOptions::new(ISS);
+    o.default_subjects = DefaultSubjects::All;
+    o.retain_failed_pushes = retain;
+    Transmitter::new(o, MemoryStore::new(), SetSigner::hs256(b"k", None).unwrap()).with_pusher(p)
+}
+
+fn jti_of(token: &str) -> String {
+    let set = SetVerifier::new(ISS)
+        .with_hs256(b"k")
+        .unwrap()
+        .verify(token)
+        .unwrap();
+    set.claims.jti.unwrap()
+}
+
+#[tokio::test]
+async fn failed_pushes_are_retained_and_retried_in_order() {
+    let p = Arc::new(FlakyPusher::default());
+    let t = flaky_engine(p.clone(), true);
+    t.create_stream(&ctx("a"), push_req(&[uri::SESSION_REVOKED]))
+        .await
+        .unwrap();
+    p.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut jtis = Vec::new();
+    for i in 0..3 {
+        let r = t
+            .publish(
+                &SecEvent::session_revoked(None),
+                &SubjectId::opaque(format!("u{i}")),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.failed.len(), 1);
+        assert_eq!(r.retained.len(), 1);
+        jtis.push(r.retained[0].1.clone());
+    }
+    // Still down: the first retry fails, everything stays kept.
+    let r = t.retry_retained().await.unwrap();
+    assert_eq!((r.failed.len(), r.retained.len(), r.pushed.len()), (1, 1, 0));
+
+    p.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let r = t.retry_retained().await.unwrap();
+    assert_eq!(r.pushed.len(), 3);
+    let sent: Vec<String> = p.sent.lock().unwrap().iter().map(|s| jti_of(s)).collect();
+    assert_eq!(sent, jtis, "retained SETs are delivered oldest first");
+    assert!(t.retry_retained().await.unwrap().pushed.is_empty());
+}
+
+#[tokio::test]
+async fn retained_sets_follow_stream_status() {
+    let p = Arc::new(FlakyPusher::default());
+    let t = flaky_engine(p.clone(), true);
+    let c = t
+        .create_stream(&ctx("a"), push_req(&[uri::SESSION_REVOKED]))
+        .await
+        .unwrap();
+    p.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    t.publish(&SecEvent::session_revoked(None), &SubjectId::opaque("u"), None)
+        .await
+        .unwrap();
+    p.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let s = |st| StreamStatus {
+        stream_id: c.stream_id.clone(),
+        status: st,
+        reason: None,
+    };
+    // Paused streams are skipped by retry_retained; re-enabling delivers the kept SET.
+    t.update_status(&ctx("a"), s(StreamState::Paused)).await.unwrap();
+    assert!(t.retry_retained().await.unwrap().pushed.is_empty());
+    t.update_status(&ctx("a"), s(StreamState::Enabled)).await.unwrap();
+    assert_eq!(p.sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn non_retryable_or_disabled_retention_drops_failed_pushes() {
+    // Rejected (RFC 8935 error body) is never retained.
+    let rp = Arc::new(RecordingPusher {
+        reject: true,
+        ..Default::default()
+    });
+    let mut o = TransmitterOptions::new(ISS);
+    o.default_subjects = DefaultSubjects::All;
+    let t = engine(rp, o);
+    t.create_stream(&ctx("a"), push_req(&[uri::SESSION_REVOKED]))
+        .await
+        .unwrap();
+    let r = t
+        .publish(&SecEvent::session_revoked(None), &SubjectId::opaque("u"), None)
+        .await
+        .unwrap();
+    assert_eq!((r.failed.len(), r.retained.len()), (1, 0));
+
+    // Retention switched off.
+    let p = Arc::new(FlakyPusher::default());
+    let t = flaky_engine(p.clone(), false);
+    t.create_stream(&ctx("a"), push_req(&[uri::SESSION_REVOKED]))
+        .await
+        .unwrap();
+    p.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = t
+        .publish(&SecEvent::session_revoked(None), &SubjectId::opaque("u"), None)
+        .await
+        .unwrap();
+    assert_eq!((r.failed.len(), r.retained.len()), (1, 0));
+    p.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(t.retry_retained().await.unwrap().pushed.is_empty());
+}

@@ -27,6 +27,8 @@ async fn main() {
     // Local development only: allow http:// and loopback push endpoints.
     opts.endpoint_policy = EndpointPolicy::allow_local_development();
     opts.default_subjects = DefaultSubjects::None;
+    // Pause streams after one hour without receiver activity (SSF 1.0 8.1.1).
+    opts.inactivity_timeout = Some(3600);
     let signer = SetSigner::from_pem(Algorithm::ES256, KEY, Some("example-key".into())).expect("key");
     let engine = Arc::new(
         Transmitter::new(opts, MemoryStore::new(), signer).with_pusher(Arc::new(PushClient::with_policy(
@@ -40,6 +42,20 @@ async fn main() {
             audience: Audience::One("https://receiver.example.com".into()),
         },
     );
+    // Housekeeping: enforce inactivity_timeout and retry SETs whose push failed.
+    let housekeeping = engine.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            if let Ok(r) = housekeeping.expire_inactive().await {
+                for id in r.paused {
+                    println!("paused inactive stream {id}");
+                }
+            }
+            let _ = housekeeping.retry_retained().await;
+        }
+    });
     let admin = axum::Router::new()
         .route("/admin/revoke", post(revoke))
         .with_state(engine.clone());

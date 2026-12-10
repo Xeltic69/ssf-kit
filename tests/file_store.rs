@@ -334,3 +334,67 @@ async fn push_credentials_are_stored_but_the_file_is_owner_only_on_unix() {
         assert_eq!(mode, 0o600);
     }
 }
+
+/// Push transport that fails with 503 until switched on.
+#[derive(Default)]
+struct SwitchPusher {
+    up: std::sync::atomic::AtomicBool,
+    sent: std::sync::Mutex<usize>,
+}
+
+impl ssf_kit::transmitter::SetPusher for SwitchPusher {
+    fn push<'a>(
+        &'a self,
+        _endpoint: &'a str,
+        _authorization: Option<&'a str>,
+        _set: &'a str,
+    ) -> ssf_kit::transmitter::BoxFuture<'a, Result<(), ssf_kit::delivery::PushError>> {
+        Box::pin(async move {
+            if !self.up.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(ssf_kit::delivery::PushError::Http(503));
+            }
+            *self.sent.lock().unwrap() += 1;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn failed_pushes_retained_before_a_restart_are_retried_after_it() {
+    let dir = TempDir::new("retained");
+    let path = dir.path();
+    let down = std::sync::Arc::new(SwitchPusher::default());
+    let t = engine(&path).with_pusher(down);
+    let req = StreamConfigRequest {
+        delivery: Some(ssf_kit::stream::Delivery::push(
+            "https://rp.example.com/events",
+            None,
+        )),
+        events_requested: Some(vec![uri::SESSION_REVOKED.into()]),
+        ..Default::default()
+    };
+    t.create_stream(&ctx(), req).await.unwrap();
+    for i in 0..2 {
+        let r = t
+            .publish(
+                &SecEvent::session_revoked(None),
+                &SubjectId::opaque(format!("u{i}")),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.retained.len(), 1);
+    }
+    drop(t);
+
+    let up = std::sync::Arc::new(SwitchPusher::default());
+    up.up.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t = engine(&path).with_pusher(up.clone());
+    let r = t.retry_retained().await.unwrap();
+    assert_eq!(r.pushed.len(), 2);
+    assert_eq!(*up.sent.lock().unwrap(), 2);
+    drop(t);
+    // Delivered SETs are gone from the file too.
+    let t = engine(&path).with_pusher(up.clone());
+    assert!(t.retry_retained().await.unwrap().pushed.is_empty());
+}

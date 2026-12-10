@@ -3,6 +3,26 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow SemVer.
 
+## [0.3.0] - 2026-12-10
+
+### Added
+- `inactivity_timeout` enforcement (SSF 1.0 Section 8.1.1): `Transmitter::expire_inactive` /
+  `expire_inactive_at` pause, disable or delete (`TransmitterOptions::inactivity_action`, default pause)
+  streams whose timeout elapsed without eligible receiver activity, and send the required stream-updated
+  event before pausing/disabling. Returns an `InactivityReport`.
+- Retry of failed pushes: with `TransmitterOptions::retain_failed_pushes` (default on) a SET whose push
+  failed with a retryable error is kept in the stream's held queue (persisted by `FileStore`);
+  `Transmitter::retry_retained` re-sends kept SETs oldest first and stops at the first renewed failure.
+  `PublishReport::retained` lists them.
+- The transmitter example runs both housekeeping calls once a minute.
+
+### Changed
+- Transmitter-initiated status changes (`set_status`) no longer count as receiver activity.
+- Breaking: `PublishReport` has a new public field `retained`; code that builds it with a struct literal
+  must add it (or use `..Default::default()`). `TransmitterOptions` has two new fields.
+- A SET whose push failed with a retryable error is no longer dropped by default; set
+  `retain_failed_pushes = false` for the old behaviour.
+
 ## [0.2.1] - 2026-12-10
 
 ### Security

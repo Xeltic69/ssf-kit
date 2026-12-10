@@ -41,7 +41,7 @@ own server or use the provided axum routers.
 
 | Spec | What is implemented |
 |---|---|
-| [OpenID Shared Signals Framework 1.0 Final](https://openid.net/specs/openid-sharedsignals-framework-1_0-final.html) | subject members (simple/complex), `jwt_id`/`saml_assertion_id`/`ip-addresses` formats, SET profile (typ, no `sub`/`exp`, `iss`, `aud`, `txn`), transmitter configuration + discovery, stream configuration/status/subjects/verification, stream-updated |
+| [OpenID Shared Signals Framework 1.0 Final](https://openid.net/specs/openid-sharedsignals-framework-1_0-final.html) | subject members (simple/complex), `jwt_id`/`saml_assertion_id`/`ip-addresses` formats, SET profile (typ, no `sub`/`exp`, `iss`, `aud`, `txn`), transmitter configuration + discovery, stream configuration/status/subjects/verification, stream-updated, `inactivity_timeout` enforcement (pause/disable/delete, 8.1.1) |
 | [OpenID CAEP 1.0 Final](https://openid.net/specs/openid-caep-1_0-final.html) | all 8 event types with their claims |
 | [OpenID RISC 1.0 Final](https://openid.net/specs/openid-risc-1_0-final.html) | all 14 event types (incl. deprecated `sessions-revoked`), Google `subject_type` compatibility |
 | [RFC 8417](https://www.rfc-editor.org/rfc/rfc8417) Security Event Token | claims model, explicit typing |
@@ -94,6 +94,18 @@ engine.publish(&SecEvent::session_revoked(Some(ssf_kit::set::now())),
 `publish` signs one SET per matching stream (subject added to the stream, or `default_subjects: ALL`;
 event type in `events_delivered`; stream not disabled), pushes it or queues it for polling, and holds it
 while the stream is paused.
+
+Two housekeeping calls are meant to run periodically (e.g. from a `tokio::time::interval`):
+
+```rust,ignore
+// SSF 1.0 8.1.1: pause (or disable/delete, see `TransmitterOptions::inactivity_action`) streams whose
+// `inactivity_timeout` (set via `TransmitterOptions::inactivity_timeout`) elapsed without receiver
+// activity; a stream-updated event is sent before pausing/disabling.
+let expired = engine.expire_inactive().await?;
+// Push SETs that failed with a retryable error (transport error, 5xx, 408, 429) are kept in the
+// stream's held queue (`retain_failed_pushes`, default on); this retries them oldest first.
+let retried = engine.retry_retained().await?;
+```
 
 To keep streams and queued SETs across restarts, replace `MemoryStore::new()` with
 `FileStore::open("ssf-store.json")?` (the file holds signed SETs **and** the receivers' push credentials, i.e. each stream's
@@ -200,6 +212,13 @@ Where the specs leave room, `ssf-kit` does the following:
 9. **Push retries:** transport errors, 5xx, 408 and 429 are retried (default 3 attempts, exponential
    backoff); RFC 8935 error responses are not.
 10. **Unacknowledged poll SETs** are redelivered after `redelivery_after_secs` (default 60).
+11. **Inactivity (SSF 8.1.1):** each stream gets the transmitter's `inactivity_timeout` at creation.
+    Eligible activity is every management call that references the stream (read/update/replace
+    configuration, status read/update, add/remove subject, verification) and, for poll streams, a
+    poll; listing all streams without a `stream_id` does not count, nor do transmitter-initiated
+    status changes. The stream expires once `now - last_activity >= inactivity_timeout`.
+12. **Retained failed pushes** are kept in the same per-stream queue as SETs held while paused, so
+    pausing keeps them, re-enabling delivers them, and disabling drops them (as for held SETs).
 
 ## Limitations
 
@@ -208,11 +227,15 @@ Where the specs leave room, `ssf-kit` does the following:
   persists streams, poll queues and held SETs for single-process deployments (a failed write is reported
   and rolled back; the file also contains push credentials, see above). For several instances or
   large queues implement `StreamStore` for a database.
-* `inactivity_timeout` is advertised but not enforced; no automatic stream expiry.
+* `inactivity_timeout` and push retries are enforced only when the application calls
+  `expire_inactive` / `retry_retained` (no built-in background task). Retained failed pushes are
+  not capped per stream; a receiver that stays unreachable accumulates SETs until the stream is
+  disabled, deleted or expired.
 * Authentication of management/poll requests is pluggable (`Authenticator`); only a static bearer-token
   implementation is included (no OAuth token introspection).
 * Push delivery runs inside `publish` (concurrently across streams, bounded by
-  `max_concurrent_pushes`); there is no persistent retry queue for failed pushes.
+  `max_concurrent_pushes`). Failed pushes are retried by `retry_retained`, not on a schedule of
+  their own; they persist across restarts only with `FileStore` (or your own `StreamStore`).
 * Not run against the OpenID conformance suite yet.
 
 ## Security
