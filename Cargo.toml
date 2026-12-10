@@ -1,6 +1,6 @@
 [package]
 name = "ssf-kit"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 description = "OpenID Shared Signals Framework 1.0, CAEP 1.0 and RISC 1.0 for Rust: typed events, SET signing/verification, transmitter engine, push/poll delivery"
 license = "MIT"
@@ -34,6 +34,7 @@ axum = { version = "0.8", optional = true }
 clap = { version = "4", optional = true, features = ["derive"] }
 
 [dev-dependencies]
+proptest = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 
 [[bin]]

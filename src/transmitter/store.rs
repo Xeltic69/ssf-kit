@@ -2,14 +2,17 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+
+use serde::{Deserialize, Serialize};
 
 use crate::event::StreamState;
 use crate::stream::StreamConfiguration;
 use crate::subject::SubjectId;
 
 /// Persistent state of one stream.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StreamRecord {
     pub config: StreamConfiguration,
     /// Receiver that owns the stream (from [`super::ReceiverContext::receiver_id`]).
@@ -27,7 +30,7 @@ pub struct StreamRecord {
 }
 
 /// A signed SET waiting for poll delivery or held while a stream is paused.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QueuedSet {
     pub jti: String,
     pub token: String,
@@ -86,6 +89,185 @@ pub struct MemoryStore {
 impl MemoryStore {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn snapshot(&self) -> Result<Snapshot, StoreError> {
+        let mut streams: Vec<StreamRecord> = lock(&self.streams)?.values().cloned().collect();
+        streams.sort_by(|a, b| a.config.stream_id.cmp(&b.config.stream_id));
+        let queues = lock(&self.queues)?
+            .iter()
+            .filter(|(_, q)| !q.is_empty())
+            .map(|(k, q)| (k.clone(), q.iter().cloned().collect()))
+            .collect();
+        let held = lock(&self.held)?
+            .iter()
+            .filter(|(_, q)| !q.is_empty())
+            .map(|(k, q)| (k.clone(), q.clone()))
+            .collect();
+        Ok(Snapshot {
+            version: SNAPSHOT_VERSION,
+            streams,
+            queues,
+            held,
+        })
+    }
+
+    fn from_snapshot(snap: Snapshot) -> Result<Self, StoreError> {
+        if snap.version != SNAPSHOT_VERSION {
+            return Err(StoreError(format!(
+                "unsupported store file version {} (expected {SNAPSHOT_VERSION})",
+                snap.version
+            )));
+        }
+        let store = Self::new();
+        *lock(&store.streams)? = snap
+            .streams
+            .into_iter()
+            .map(|r| (r.config.stream_id.clone(), r))
+            .collect();
+        *lock(&store.queues)? = snap.queues.into_iter().map(|(k, q)| (k, q.into())).collect();
+        *lock(&store.held)? = snap.held;
+        Ok(store)
+    }
+}
+
+const SNAPSHOT_VERSION: u32 = 1;
+
+/// On-disk representation used by [`FileStore`].
+#[derive(Debug, Serialize, Deserialize)]
+struct Snapshot {
+    version: u32,
+    streams: Vec<StreamRecord>,
+    #[serde(default)]
+    queues: HashMap<String, Vec<QueuedSet>>,
+    #[serde(default)]
+    held: HashMap<String, Vec<QueuedSet>>,
+}
+
+/// File-backed [`StreamStore`]: streams, poll queues and held SETs survive restarts.
+///
+/// The whole state is kept in memory (a [`MemoryStore`]) and written to one JSON file after
+/// every change: the data is serialised to `<path>.tmp`, flushed to disk and then renamed over
+/// the target, so a crash leaves either the old or the new file, never a torn one. Intended for
+/// single-process deployments with modest numbers of streams and queued SETs; for anything else
+/// implement [`StreamStore`] for a database. File I/O is blocking and short; it runs inside the
+/// async methods while holding a lock. If a write fails the error is returned to the caller, but
+/// the in-memory state already contains the change (the next successful write persists it).
+///
+/// The file contains queued signed SETs, so give it restrictive permissions.
+#[derive(Debug)]
+pub struct FileStore {
+    path: PathBuf,
+    inner: MemoryStore,
+    write_lock: Mutex<()>,
+}
+
+impl FileStore {
+    /// Open the store at `path`, loading existing data, or start empty if the file does not exist
+    /// (the file is created on the first change). A file that cannot be parsed is an error and is
+    /// never overwritten.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
+        let path = path.as_ref().to_path_buf();
+        let inner = match std::fs::read(&path) {
+            Ok(bytes) => {
+                let snap: Snapshot = serde_json::from_slice(&bytes)
+                    .map_err(|e| StoreError(format!("cannot parse {}: {e}", path.display())))?;
+                MemoryStore::from_snapshot(snap)?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => MemoryStore::new(),
+            Err(e) => return Err(StoreError(format!("cannot read {}: {e}", path.display()))),
+        };
+        Ok(Self {
+            path,
+            inner,
+            write_lock: Mutex::new(()),
+        })
+    }
+
+    /// Path of the backing file.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn persist(&self) -> Result<(), StoreError> {
+        use std::io::Write;
+        let _guard = lock(&self.write_lock)?;
+        let bytes = serde_json::to_vec_pretty(&self.inner.snapshot()?)
+            .map_err(|e| StoreError(format!("cannot serialise store: {e}")))?;
+        let mut tmp = self.path.clone().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let io = |what: &str, e: std::io::Error| StoreError(format!("{what} {}: {e}", self.path.display()));
+        let mut f = std::fs::File::create(&tmp).map_err(|e| io("cannot write", e))?;
+        f.write_all(&bytes).map_err(|e| io("cannot write", e))?;
+        f.sync_all().map_err(|e| io("cannot sync", e))?;
+        drop(f);
+        std::fs::rename(&tmp, &self.path).map_err(|e| io("cannot replace", e))
+    }
+}
+
+impl StreamStore for FileStore {
+    async fn insert(&self, rec: StreamRecord) -> Result<(), StoreError> {
+        self.inner.insert(rec).await?;
+        self.persist()
+    }
+
+    async fn get(&self, stream_id: &str) -> Result<Option<StreamRecord>, StoreError> {
+        self.inner.get(stream_id).await
+    }
+
+    async fn list(&self, owner: Option<&str>) -> Result<Vec<StreamRecord>, StoreError> {
+        self.inner.list(owner).await
+    }
+
+    async fn update(&self, rec: StreamRecord) -> Result<(), StoreError> {
+        self.inner.update(rec).await?;
+        self.persist()
+    }
+
+    async fn delete(&self, stream_id: &str) -> Result<bool, StoreError> {
+        let existed = self.inner.delete(stream_id).await?;
+        if existed {
+            self.persist()?;
+        }
+        Ok(existed)
+    }
+
+    async fn enqueue(&self, stream_id: &str, set: QueuedSet) -> Result<(), StoreError> {
+        self.inner.enqueue(stream_id, set).await?;
+        self.persist()
+    }
+
+    async fn fetch(
+        &self,
+        stream_id: &str,
+        max: Option<usize>,
+        now: i64,
+        redeliver_before: i64,
+    ) -> Result<(Vec<QueuedSet>, bool), StoreError> {
+        let out = self.inner.fetch(stream_id, max, now, redeliver_before).await?;
+        if !out.0.is_empty() {
+            self.persist()?;
+        }
+        Ok(out)
+    }
+
+    async fn ack(&self, stream_id: &str, jtis: &[String]) -> Result<(), StoreError> {
+        self.inner.ack(stream_id, jtis).await?;
+        self.persist()
+    }
+
+    async fn hold(&self, stream_id: &str, set: QueuedSet) -> Result<(), StoreError> {
+        self.inner.hold(stream_id, set).await?;
+        self.persist()
+    }
+
+    async fn take_held(&self, stream_id: &str) -> Result<Vec<QueuedSet>, StoreError> {
+        let held = self.inner.take_held(stream_id).await?;
+        if !held.is_empty() {
+            self.persist()?;
+        }
+        Ok(held)
     }
 }
 

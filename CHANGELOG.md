@@ -3,6 +3,18 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow SemVer.
 
+## [0.2.0] - 2026-12-10
+
+### Added
+- `FileStore`: a file-backed `StreamStore` that persists streams, poll queues and held SETs in one
+  JSON file (atomic write via temp file + rename). A corrupt or unknown-version file is an error and
+  is never overwritten. `StreamRecord` and `QueuedSet` are now `Serialize`/`Deserialize`.
+- Property-based robustness tests (`proptest`): random and spec-shaped JSON through all typed models,
+  random/tampered tokens through the SET verifier and decoder.
+
+### Changed
+- README: the "in-memory store loses data on restart" limitation is narrowed to `MemoryStore`.
+
 ## [0.1.1] - 2026-12-10
 
 ### Security

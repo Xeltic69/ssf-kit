@@ -95,6 +95,9 @@ engine.publish(&SecEvent::session_revoked(Some(ssf_kit::set::now())),
 event type in `events_delivered`; stream not disabled), pushes it or queues it for polling, and holds it
 while the stream is paused.
 
+To keep streams and queued SETs across restarts, replace `MemoryStore::new()` with
+`FileStore::open("ssf-store.json")?` (the file holds signed SETs; restrict its permissions).
+
 ## Quickstart: receiver
 
 ```rust,ignore
@@ -153,6 +156,11 @@ Exit codes: 0 valid, 1 invalid, 2 usage or I/O error. Generate a test key with
 * **End-to-end:** `tests/end_to_end.rs` runs a transmitter and a receiver on localhost and delivers a
   CAEP session-revoked event via push and via poll (plus verification with `state`, pause/hold/enable,
   `setErrs` reporting, 401/404 handling).
+* **Persistence:** `tests/file_store.rs` restarts a transmitter on the same `FileStore` file and checks that
+  streams, unacknowledged poll SETs and acknowledgements survive, and that a corrupt file is never overwritten.
+* **Robustness:** `tests/robustness.rs` (property tests, 512 cases each) feeds random and spec-shaped JSON to
+  all typed models and random/tampered tokens to the SET verifier: no panics, accepted values round-trip,
+  and every single-character change to a signed SET is rejected.
 * **Public transmitters (fetched 2026-12-10 with `ssf config` / `ssf jwks`):**
 
   | Issuer | Result |
@@ -191,7 +199,9 @@ Where the specs leave room, `ssf-kit` does the following:
 ## Limitations
 
 * No JWE (encrypted SETs) and no unsigned (`alg: none`) SETs.
-* The in-memory store loses data on restart; implement `StreamStore` for persistence.
+* `MemoryStore` loses data on restart; `FileStore` (one JSON file, rewritten atomically after every change)
+  persists streams, poll queues and held SETs for single-process deployments. For several instances or
+  large queues implement `StreamStore` for a database.
 * `inactivity_timeout` is advertised but not enforced; no automatic stream expiry.
 * Authentication of management/poll requests is pluggable (`Authenticator`); only a static bearer-token
   implementation is included (no OAuth token introspection).

@@ -16,7 +16,7 @@ use futures_util::StreamExt;
 use jsonwebtoken::jwk::JwkSet;
 use tokio::sync::Notify;
 
-pub use store::{MemoryStore, QueuedSet, StoreError, StreamRecord, StreamStore};
+pub use store::{FileStore, MemoryStore, QueuedSet, StoreError, StreamRecord, StreamStore};
 
 use crate::config::{
     AuthorizationScheme, DELIVERY_POLL, DELIVERY_PUSH, DefaultSubjects, TransmitterConfiguration,
