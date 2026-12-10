@@ -1,0 +1,217 @@
+# ssf-kit
+
+[![CI](https://github.com/Xeltic69/ssf-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/Xeltic69/ssf-kit/actions/workflows/ci.yml)
+![status: alpha](https://img.shields.io/badge/status-alpha-orange)
+![license: MIT](https://img.shields.io/badge/license-MIT-blue)
+
+A Rust crate and CLI for the OpenID **Shared Signals Framework 1.0**, **CAEP 1.0** and **RISC 1.0**
+(all Final, September 2025), for both sides of the wire. It gives you typed models for every event,
+subject identifier and management API message; a Security Event Token (SET) builder, signer and
+verifier; a transmitter engine (stream management, subject routing, verification, stream-updated
+events) behind a storage trait; push (RFC 8935) and poll (RFC 8936) delivery for transmitters and
+receivers; and optional axum routers. Identity providers can use it to *emit* session-revoked,
+credential-change or account-disabled signals; relying parties can use it to *receive and verify* them.
+
+**Status: alpha (v0.1.0).** APIs may change. Not yet run against the OpenID conformance suite.
+
+## Why this exists / what exists already
+
+Shared Signals became final in September 2025, but most open-source code covers only the receiver
+side or a demo transmitter:
+
+| Project | Language | Scope (as of December 2026) |
+|---|---|---|
+| [SGNL-ai/caep.dev](https://github.com/SGNL-ai/caep.dev) | Go | SET library and receiver (vendor-backed, 19 stars) |
+| [duo-labs/sharedsignals](https://github.com/duo-labs/sharedsignals) | Python | 26 stars, last push March 2025 |
+| [easyssf/easyssf-java](https://github.com/easyssf/easyssf-java) | Java | 15 stars, young project |
+| [authkestra-ssf](https://crates.io/crates/authkestra-ssf) | Rust | ingest and validate SETs, part of the authkestra framework |
+| [oidc-caep-risc](https://crates.io/crates/oidc-caep-risc) | Rust | confidential OIDC relying party with one CAEP/RISC poll stream |
+
+There was no standalone Rust library that implements a *transmitter* (stream management API,
+subject routing, push and poll queues) together with the receiver side. Rust identity providers are
+asking for exactly that:
+
+* Rauthy: [sebadob/rauthy#1729 "Add CAEP/SSF support"](https://github.com/sebadob/rauthy/issues/1729)
+* Kanidm: [kanidm/kanidm#3599 "Please consider support for Shared Signals Framework (SSF)"](https://github.com/kanidm/kanidm/issues/3599)
+
+`ssf-kit` is framework-agnostic (the engine has no HTTP dependency), so an IdP can mount it in its
+own server or use the provided axum routers.
+
+## Supported specifications
+
+| Spec | What is implemented |
+|---|---|
+| [OpenID Shared Signals Framework 1.0 Final](https://openid.net/specs/openid-sharedsignals-framework-1_0-final.html) | subject members (simple/complex), `jwt_id`/`saml_assertion_id`/`ip-addresses` formats, SET profile (typ, no `sub`/`exp`, `iss`, `aud`, `txn`), transmitter configuration + discovery, stream configuration/status/subjects/verification, stream-updated |
+| [OpenID CAEP 1.0 Final](https://openid.net/specs/openid-caep-1_0-final.html) | all 8 event types with their claims |
+| [OpenID RISC 1.0 Final](https://openid.net/specs/openid-risc-1_0-final.html) | all 14 event types (incl. deprecated `sessions-revoked`), Google `subject_type` compatibility |
+| [RFC 8417](https://www.rfc-editor.org/rfc/rfc8417) Security Event Token | claims model, explicit typing |
+| [RFC 8935](https://www.rfc-editor.org/rfc/rfc8935) Push delivery | client (202/400 handling, error codes, retries) and receiver handler |
+| [RFC 8936](https://www.rfc-editor.org/rfc/rfc8936) Poll delivery | transmitter endpoint logic (ack, setErrs, maxEvents, returnImmediately, long poll, redelivery) and client |
+| [RFC 9493](https://www.rfc-editor.org/rfc/rfc9493) Subject Identifiers | all 8 formats incl. `aliases` |
+
+## Install
+
+From GitHub (not published on crates.io):
+
+```sh
+cargo add --git https://github.com/Xeltic69/ssf-kit ssf-kit
+# with axum routers:
+cargo add --git https://github.com/Xeltic69/ssf-kit ssf-kit --features axum
+# the CLI:
+cargo install --git https://github.com/Xeltic69/ssf-kit ssf-kit
+```
+
+Features: `client` (default; reqwest-based HTTP clients), `cli` (default; the `ssf` binary),
+`axum` (routers). Library-only users can set `default-features = false`.
+
+## Quickstart: transmitter
+
+```rust,ignore
+use std::sync::Arc;
+use ssf_kit::{Algorithm, Audience, SecEvent, SetSigner, SubjectId};
+use ssf_kit::delivery::push::PushClient;
+use ssf_kit::transmitter::{MemoryStore, ReceiverContext, StaticBearerAuth, Transmitter, TransmitterOptions};
+
+let signer = SetSigner::from_pem(Algorithm::ES256, &std::fs::read("key.pem")?, Some("key-1".into()))?;
+let engine = Arc::new(
+    Transmitter::new(TransmitterOptions::new("https://idp.example.com"), MemoryStore::new(), signer)
+        .with_pusher(Arc::new(PushClient::new())),
+);
+// Map receiver credentials to a receiver identity and audience.
+let auth = StaticBearerAuth::new().with_token("token-of-rp1", ReceiverContext {
+    receiver_id: "rp1".into(),
+    audience: Audience::One("https://rp1.example.com".into()),
+});
+// Serves /.well-known/ssf-configuration, /jwks.json, /ssf/stream, /ssf/status,
+// /ssf/subjects:add, /ssf/subjects:remove, /ssf/verify and /ssf/poll/{stream_id}.
+let app = ssf_kit::axum::transmitter_router(engine.clone(), Arc::new(auth));
+
+// Later, when a session is revoked:
+engine.publish(&SecEvent::session_revoked(Some(ssf_kit::set::now())),
+               &SubjectId::email("alice@example.com"), Some("txn-123".into())).await?;
+```
+
+`publish` signs one SET per matching stream (subject added to the stream, or `default_subjects: ALL`;
+event type in `events_delivered`; stream not disabled), pushes it or queues it for polling, and holds it
+while the stream is paused.
+
+## Quickstart: receiver
+
+```rust,ignore
+use ssf_kit::client::TransmitterClient;
+use ssf_kit::delivery::SetReceiver;
+use ssf_kit::stream::{AddSubjectRequest, Delivery, StreamConfigRequest};
+use ssf_kit::{SetVerifier, SubjectId, event::uri};
+
+let client = TransmitterClient::discover("https://idp.example.com", Some("Bearer token-of-rp1".into()),
+                                         &Default::default()).await?;   // fetch + validate metadata
+let verifier = SetVerifier::new("https://idp.example.com")
+    .with_audience(["https://rp1.example.com"])
+    .with_jwks(&client.jwks().await?)?;
+let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+let receiver = std::sync::Arc::new(SetReceiver::new(verifier).with_sink(tx));
+let app = ssf_kit::axum::receiver_router("/ssf/events", receiver, Some("Bearer push-secret".into()));
+
+let stream = client.create_stream(&StreamConfigRequest {
+    delivery: Some(Delivery::push("https://rp1.example.com/ssf/events", Some("Bearer push-secret".into()))),
+    events_requested: Some(vec![uri::SESSION_REVOKED.into()]),
+    ..Default::default()
+}).await?;
+client.add_subject(&AddSubjectRequest { stream_id: stream.stream_id, subject: SubjectId::email("alice@example.com"), verified: None }).await?;
+while let Some(set) = rx.recv().await { /* set.claims.event()? -> SecEvent::SessionRevoked(..) */ }
+```
+
+For poll delivery use `ssf_kit::delivery::poll::PollingReceiver`, which acknowledges accepted SETs and
+reports failed ones via `setErrs` on the next request.
+
+Runnable versions: `examples/transmitter.rs` and `examples/receiver.rs`
+(`cargo run --example transmitter --features axum`, then
+`cargo run --example receiver --features axum -- push alice@example.com`).
+
+## CLI
+
+```text
+ssf decode <SET|file|->                       decode without verifying, check SSF structure
+ssf verify <SET> --iss <ISS> [--aud <AUD>] (--jwks <file|url> | --key <pem> --alg ES256 | --hs256-secret <s>)
+ssf generate --iss <ISS> --aud <AUD> --event session-revoked --sub-email a@example.com --key key.pem [--print-jwks]
+ssf config <ISSUER> [--risc] [--json]         fetch /.well-known/ssf-configuration and validate it
+ssf config --file metadata.json [ISSUER]      validate a local document
+ssf jwks <file|url>                           check that a JWKS loads as SET verification keys
+ssf events                                    list known event type URIs
+```
+
+Exit codes: 0 valid, 1 invalid, 2 usage or I/O error. Generate a test key with
+`openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out key.pem`.
+
+## Tested against
+
+* **Spec examples:** all 80 JSON examples from SSF 1.0, CAEP 1.0, RISC 1.0, RFC 9493 and RFC 8936
+  (`tests/vectors/`, reusable by other implementations) parse into the typed models and serialize back
+  to identical JSON; 28 example SETs pass the claim checks; the 3 subject-matching examples of SSF
+  8.1.3.1 give the expected results. Two source examples needed fixes (a trailing comma in RISC
+  Figure 2; SSF Figures 1-2 are bare members) - see `tests/vectors/README.md`.
+* **End-to-end:** `tests/end_to_end.rs` runs a transmitter and a receiver on localhost and delivers a
+  CAEP session-revoked event via push and via poll (plus verification with `state`, pause/hold/enable,
+  `setErrs` reporting, 401/404 handling).
+* **Public transmitters (fetched 2026-12-10 with `ssf config` / `ssf jwks`):**
+
+  | Issuer | Result |
+  |---|---|
+  | `https://ssf.caep.dev` | parses, 0 errors; warning: `spec_version` is `1_0-ID2` (draft, not final); no add/remove subject endpoints advertised; JWKS 1/1 RS256 key loads |
+  | `https://ssf.stg.caep.dev` | same as above |
+  | `https://accounts.google.com` (legacy `/.well-known/risc-configuration`) | parses, 0 errors; warnings: no `spec_version` (implies 1_0-ID1), legacy delivery method `http://schemas.openid.net/secevent/risc/delivery-method/push`; 4 non-SSF `get_/update_*_endpoint` members kept; JWKS 2/2 RS256 keys load |
+
+  Receiving real SETs from these services needs an account/registration, which was not done.
+* **Not yet tested:** the [OpenID Foundation conformance suite](https://openid.net/certification/) has
+  SSF transmitter and receiver test plans; running it is the next step.
+
+## Documented assumptions
+
+Where the specs leave room, `ssf-kit` does the following:
+
+1. **Simple vs complex subject matching** (not defined by SSF 8.1.3.1): a simple subject matches a
+   complex subject if one member of the complex subject is identical to it. `aliases` match if any alias
+   matches. Simple subjects are compared exactly (no email canonicalization).
+2. **`events_requested` absent** on create/PUT: `events_delivered` is empty (the spec defines delivered
+   events as a subset of supported ∩ requested).
+3. **Poll stream `endpoint_url`** is `{base_url}/ssf/poll/{stream_id}`; a receiver-supplied URL is ignored.
+4. **Unknown enum values** (e.g. an unlisted `credential_type`) are kept as `Other(..)` instead of
+   rejecting the event; `SecEvent::validate()` reports MUST violations.
+5. **`reason_admin`/`reason_user`** accept a language map (CAEP) or a plain string (RISC 2.7 does not
+   define the format).
+6. **Verification events:** a `state` the receiver did not request is answered with `invalid_state`;
+   verification events without `state` (transmitter-initiated) are accepted.
+7. **Duplicate SETs** (same `jti`) are acknowledged (202 / ack) but not forwarded twice.
+8. **SET errors to RFC 8935 codes:** bad signature or unknown `kid` → `invalid_key`; wrong `iss` →
+   `invalid_issuer`; wrong `aud` → `invalid_audience`; everything else → `invalid_request`.
+9. **Push retries:** transport errors, 5xx, 408 and 429 are retried (default 3 attempts, exponential
+   backoff); RFC 8935 error responses are not.
+10. **Unacknowledged poll SETs** are redelivered after `redelivery_after_secs` (default 60).
+
+## Limitations
+
+* No JWE (encrypted SETs) and no unsigned (`alg: none`) SETs.
+* The in-memory store loses data on restart; implement `StreamStore` for persistence.
+* `inactivity_timeout` is advertised but not enforced; no automatic stream expiry.
+* Authentication of management/poll requests is pluggable (`Authenticator`); only a static bearer-token
+  implementation is included (no OAuth token introspection).
+* Push delivery happens inline in `publish` (no background queue/worker).
+* No outbound URL allow-listing for receiver-supplied push endpoints: a deployment must restrict
+  `endpoint_url` values (SSRF) before exposing stream creation to untrusted receivers.
+* Not run against the OpenID conformance suite yet.
+
+## Development
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets --all-features -- -D warnings
+cargo test --all-features
+python scripts/extract_vectors.py <dir-with-spec-html-and-rfc-txt> tests/vectors rfc   # re-extract vectors
+```
+
+The keys in `tests/keys/` are test-only and must never be used in production.
+
+## License
+
+MIT, see [LICENSE](LICENSE). Spec examples in `tests/vectors/` are reproduced under the OpenID
+Foundation and IETF Trust licences for implementers (see `tests/vectors/README.md`).
