@@ -1,0 +1,54 @@
+[package]
+name = "ssf-kit"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "OpenID Shared Signals Framework 1.0, CAEP 1.0 and RISC 1.0 for Rust: typed events, SET signing/verification, transmitter engine, push/poll delivery"
+license = "MIT"
+repository = "https://github.com/Xeltic69/ssf-kit"
+readme = "README.md"
+keywords = ["ssf", "caep", "risc", "security-event", "openid"]
+categories = ["authentication", "web-programming"]
+exclude = ["scripts/"]
+
+[features]
+default = ["client", "cli"]
+# HTTP clients (push delivery, poll client, configuration fetch, stream management client).
+client = ["dep:reqwest"]
+# Ready-made axum routers for transmitter and receiver endpoints.
+axum = ["dep:axum"]
+# The `ssf` command-line tool.
+cli = ["client", "dep:clap", "tokio/rt-multi-thread", "tokio/macros"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "rust_crypto"] }
+uuid = { version = "1", features = ["v4"] }
+url = "2"
+base64 = "0.22"
+tokio = { version = "1", features = ["sync", "time"] }
+reqwest = { version = "0.13", optional = true, default-features = false, features = ["json", "query", "rustls", "http2"] }
+axum = { version = "0.8", optional = true }
+clap = { version = "4", optional = true, features = ["derive"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
+
+[[bin]]
+name = "ssf"
+path = "src/bin/ssf.rs"
+required-features = ["cli"]
+
+[[example]]
+name = "transmitter"
+required-features = ["axum", "client"]
+
+[[example]]
+name = "receiver"
+required-features = ["axum", "client"]
+
+[[test]]
+name = "end_to_end"
+required-features = ["axum", "client"]

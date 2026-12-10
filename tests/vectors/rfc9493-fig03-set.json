@@ -1,0 +1,21 @@
+{
+  "iss": "issuer.example.com",
+  "iat": 1508184845,
+  "aud": "aud.example.com",
+  "events": {
+    "https://secevent.example.com/events/message-interception": {
+      "from": {
+        "format": "email",
+        "email": "alice@example.com"
+      },
+      "to": {
+        "format": "email",
+        "email": "bob@example.com"
+      },
+      "interceptor": {
+        "format": "email",
+        "email": "eve@example.com"
+      }
+    }
+  }
+}

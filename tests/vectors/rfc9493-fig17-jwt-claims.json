@@ -1,0 +1,8 @@
+{
+  "iss": "issuer.example.com",
+  "sub": "user@example.com",
+  "sub_id": {
+    "format": "account",
+    "uri": "acct:example.user@service.example.com"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "format": "aliases",
+  "identifiers": [
+    {
+      "format": "email",
+      "email": "user@example.com"
+    },
+    {
+      "format": "phone_number",
+      "phone_number": "+12065550100"
+    },
+    {
+      "format": "email",
+      "email": "user+qualifier@example.com"
+    }
+  ]
+}

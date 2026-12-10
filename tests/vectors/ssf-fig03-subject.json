@@ -1,0 +1,5 @@
+{
+  "format": "jwt_id",
+  "iss": "https://idp.example.com/123456789/",
+  "jti": "B70BA622-9515-4353-A866-823539EECBC8"
+}

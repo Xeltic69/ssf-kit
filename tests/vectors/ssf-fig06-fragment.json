@@ -1,0 +1,4 @@
+{
+  "typ": "secevent+jwt",
+  "alg": "HS256"
+}

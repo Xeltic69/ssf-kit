@@ -1,0 +1,12 @@
+{
+  "delivery": {
+    "method": "urn:ietf:rfc:8935",
+    "endpoint_url": "https://receiver.example.com/events"
+  },
+  "events_requested": [
+    "urn:example:secevent:events:type_2",
+    "urn:example:secevent:events:type_3",
+    "urn:example:secevent:events:type_4"
+  ],
+  "description": "Stream for Receiver A using events type_2, type_3, type_4"
+}

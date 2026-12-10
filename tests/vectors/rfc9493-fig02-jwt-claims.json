@@ -1,0 +1,7 @@
+{
+  "iss": "issuer.example.com",
+  "sub_id": {
+    "format": "phone_number",
+    "phone_number": "+12065550100"
+  }
+}

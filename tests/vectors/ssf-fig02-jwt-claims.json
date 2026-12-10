@@ -1,0 +1,14 @@
+{
+  "sub_id": {
+    "format": "complex",
+    "user": {
+      "format": "email",
+      "email": "bar@example.com"
+    },
+    "tenant": {
+      "format": "iss_sub",
+      "iss": "https://example.com/idp1",
+      "sub": "1234"
+    }
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "iss": "client.example.com",
+  "sub_id": {
+    "format": "iss_sub",
+    "iss": "issuer.example.com",
+    "sub": "example_user"
+  }
+}

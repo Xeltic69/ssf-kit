@@ -1,0 +1,12 @@
+{
+  "ack": [
+    "3d0c3cf797584bd193bd0fb1bd4e7d30"
+  ],
+  "setErrs": {
+    "4d3559ec67504aaba65d40b0363faad8": {
+      "err": "authentication_failed",
+      "description": "The SET could not be authenticated"
+    }
+  },
+  "returnImmediately": true
+}

@@ -1,0 +1,6 @@
+{
+  "sub_id": {
+    "format": "email",
+    "email": "foo@example.com"
+  }
+}

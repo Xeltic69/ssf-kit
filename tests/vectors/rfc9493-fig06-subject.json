@@ -1,0 +1,5 @@
+{
+  "format": "iss_sub",
+  "iss": "https://issuer.example.com/",
+  "sub": "145234573"
+}

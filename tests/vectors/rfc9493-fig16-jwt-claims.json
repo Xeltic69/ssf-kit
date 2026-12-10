@@ -1,0 +1,8 @@
+{
+  "iss": "issuer.example.com",
+  "sub": "liz@example.com",
+  "sub_id": {
+    "format": "email",
+    "email": "elizabeth@example.com"
+  }
+}

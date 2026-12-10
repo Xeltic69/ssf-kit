@@ -1,0 +1,27 @@
+{
+  "stream_id": "f67e39a0a4d34d56b3aa1bc4cff0069f",
+  "iss": "https://tr.example.com",
+  "aud": [
+    "https://receiver.example.com/web",
+    "https://receiver.example.com/mobile"
+  ],
+  "delivery": {
+    "method": "urn:ietf:rfc:8935",
+    "endpoint_url": "https://receiver.example.com/events"
+  },
+  "events_supported": [
+    "urn:example:secevent:events:type_1",
+    "urn:example:secevent:events:type_2",
+    "urn:example:secevent:events:type_3"
+  ],
+  "events_requested": [
+    "urn:example:secevent:events:type_2",
+    "urn:example:secevent:events:type_3",
+    "urn:example:secevent:events:type_4"
+  ],
+  "events_delivered": [
+    "urn:example:secevent:events:type_2",
+    "urn:example:secevent:events:type_3"
+  ],
+  "description": "Stream for Receiver B using events type_2, type_3, type_4"
+}

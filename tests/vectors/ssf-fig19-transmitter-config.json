@@ -1,0 +1,27 @@
+{
+  "spec_version": "1_0",
+  "issuer": "https://tr.example.com",
+  "jwks_uri": "https://tr.example.com/jwks.json",
+  "delivery_methods_supported": [
+    "urn:ietf:rfc:8935",
+    "urn:ietf:rfc:8936"
+  ],
+  "configuration_endpoint": "https://tr.example.com/ssf/mgmt/stream",
+  "status_endpoint": "https://tr.example.com/ssf/mgmt/status",
+  "add_subject_endpoint": "https://tr.example.com/ssf/mgmt/subject:add",
+  "remove_subject_endpoint": "https://tr.example.com/ssf/mgmt/subject:remove",
+  "verification_endpoint": "https://tr.example.com/ssf/mgmt/verification",
+  "critical_subject_members": [
+    "tenant",
+    "user"
+  ],
+  "authorization_schemes": [
+    {
+      "spec_urn": "urn:ietf:rfc:6749"
+    },
+    {
+      "spec_urn": "urn:ietf:rfc:8705"
+    }
+  ],
+  "default_subjects": "NONE"
+}

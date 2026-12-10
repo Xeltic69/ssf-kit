@@ -1,0 +1,5 @@
+{
+  "format": "saml_assertion_id",
+  "issuer": "https://idp.example.com/123456789/",
+  "assertion_id": "_8e8dc5f69a98cc4c1ff3427e5ce34606fd672f91e6"
+}

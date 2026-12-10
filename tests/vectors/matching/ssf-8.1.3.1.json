@@ -1,0 +1,77 @@
+{
+  "source": "https://openid.net/specs/openid-sharedsignals-framework-1_0-final.html#section-8.1.3.1",
+  "cases": [
+    {
+      "description": "SSF 1.0 Section 8.1.3.1 example 1: receiver subject less restrictive than event subject",
+      "stream_subject": {
+        "format": "complex",
+        "tenant": {
+          "format": "opaque",
+          "id": "example-a38h4792-uw2"
+        }
+      },
+      "event_subject": {
+        "format": "complex",
+        "tenant": {
+          "format": "opaque",
+          "id": "example-a38h4792-uw2"
+        },
+        "user": {
+          "format": "email",
+          "email": "jdoe@example.com"
+        }
+      },
+      "matches": true
+    },
+    {
+      "description": "SSF 1.0 Section 8.1.3.1 example 2: receiver subject more restrictive than event subject",
+      "stream_subject": {
+        "format": "complex",
+        "user": {
+          "format": "email",
+          "email": "jdoe@example.com"
+        },
+        "device": {
+          "format": "ip-addresses",
+          "ip-addresses": [
+            "10.29.37.75"
+          ]
+        }
+      },
+      "event_subject": {
+        "format": "complex",
+        "user": {
+          "format": "email",
+          "email": "jdoe@example.com"
+        }
+      },
+      "matches": true
+    },
+    {
+      "description": "SSF 1.0 Section 8.1.3.1 example 3: complex subjects that do not match",
+      "stream_subject": {
+        "format": "complex",
+        "user": {
+          "format": "email",
+          "email": "jdoe@example.com"
+        },
+        "group": {
+          "format": "did",
+          "url": "did:example:123456"
+        }
+      },
+      "event_subject": {
+        "format": "complex",
+        "user": {
+          "format": "email",
+          "email": "jdoe@example.com"
+        },
+        "group": {
+          "format": "did",
+          "url": "did:example:9999999"
+        }
+      },
+      "matches": false
+    }
+  ]
+}

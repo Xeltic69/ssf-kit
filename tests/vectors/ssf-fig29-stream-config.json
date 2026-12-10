@@ -1,0 +1,9 @@
+{
+  "stream_id": "f67e39a0a4d34d56b3aa1bc4cff0069f",
+  "events_requested": [
+    "urn:example:secevent:events:type_2",
+    "urn:example:secevent:events:type_3",
+    "urn:example:secevent:events:type_4"
+  ],
+  "description": "Stream for Receiver B using events type_2, type_3, type_4"
+}

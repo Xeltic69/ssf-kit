@@ -1,0 +1,778 @@
+//! Transmitter engine: stream management (SSF 1.0 Section 8), event routing by
+//! subject and `events_delivered`, verification and stream-updated events, push
+//! dispatch and poll queues.
+//!
+//! The engine is framework-agnostic; the `axum` feature wraps it in HTTP routes.
+
+pub mod store;
+
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use jsonwebtoken::jwk::JwkSet;
+use tokio::sync::Notify;
+
+pub use store::{MemoryStore, QueuedSet, StoreError, StreamRecord, StreamStore};
+
+use crate::config::{
+    AuthorizationScheme, DELIVERY_POLL, DELIVERY_PUSH, DefaultSubjects, TransmitterConfiguration,
+};
+use crate::delivery::{PollRequest, PollResponse, PushError, SetErrorResponse};
+use crate::event::{SecEvent, StreamState, StreamStateField, StreamUpdated, Verification};
+use crate::set::{Audience, SetBuilder, SetError, SetSigner, now};
+use crate::stream::{
+    AddSubjectRequest, Delivery, RemoveSubjectRequest, StreamConfigRequest, StreamConfiguration,
+    StreamStatus, VerificationRequest,
+};
+use crate::subject::SubjectId;
+
+/// A boxed, sendable future (used to keep [`SetPusher`] object-safe).
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Push transport used by the engine. Implemented by
+/// [`crate::delivery::push::PushClient`] (feature `client`).
+pub trait SetPusher: Send + Sync {
+    fn push<'a>(
+        &'a self,
+        endpoint: &'a str,
+        authorization: Option<&'a str>,
+        set: &'a str,
+    ) -> BoxFuture<'a, Result<(), PushError>>;
+}
+
+/// The authenticated receiver making a management or poll request. How it is
+/// derived from credentials is up to the integrator (SSF 1.0 Section 8: the
+/// authorization MUST associate a receiver with stream IDs and `aud` values).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReceiverContext {
+    /// Stable receiver identifier; streams are owned by it.
+    pub receiver_id: String,
+    /// `aud` value(s) used for this receiver's streams and SETs.
+    pub audience: Audience,
+}
+
+/// Maps an `Authorization` header to a receiver.
+pub trait Authenticator: Send + Sync {
+    fn authenticate(&self, authorization: Option<&str>) -> Option<ReceiverContext>;
+}
+
+/// Static bearer-token authenticator (for tests, examples and simple deployments).
+#[derive(Debug, Clone, Default)]
+pub struct StaticBearerAuth {
+    tokens: HashMap<String, ReceiverContext>,
+}
+
+impl StaticBearerAuth {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Accept `Authorization: Bearer <token>` as `ctx`.
+    pub fn with_token(mut self, token: impl Into<String>, ctx: ReceiverContext) -> Self {
+        self.tokens.insert(token.into(), ctx);
+        self
+    }
+}
+
+impl Authenticator for StaticBearerAuth {
+    fn authenticate(&self, authorization: Option<&str>) -> Option<ReceiverContext> {
+        let a = authorization?;
+        let (scheme, token) = a.split_once(' ')?;
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return None;
+        }
+        self.tokens.get(token.trim()).cloned()
+    }
+}
+
+/// An error answered with an HTTP status code (SSF 1.0 Tables 1-10).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{status}: {message}")]
+pub struct ApiError {
+    pub status: u16,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(status: u16, message: impl Into<String>) -> Self {
+        ApiError {
+            status,
+            message: message.into(),
+        }
+    }
+    fn bad_request(m: impl Into<String>) -> Self {
+        Self::new(400, m)
+    }
+    fn not_found() -> Self {
+        Self::new(404, "no stream with this stream_id for this receiver")
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(e: StoreError) -> Self {
+        ApiError::new(500, e.to_string())
+    }
+}
+
+impl From<SetError> for ApiError {
+    fn from(e: SetError) -> Self {
+        ApiError::new(500, e.to_string())
+    }
+}
+
+/// Relative endpoint paths served by the transmitter.
+#[derive(Debug, Clone)]
+pub struct EndpointPaths {
+    pub jwks: String,
+    pub configuration: String,
+    pub status: String,
+    pub add_subject: String,
+    pub remove_subject: String,
+    pub verification: String,
+    /// Poll endpoint prefix; the stream ID is appended as a path segment.
+    pub poll: String,
+}
+
+impl Default for EndpointPaths {
+    fn default() -> Self {
+        EndpointPaths {
+            jwks: "/jwks.json".into(),
+            configuration: "/ssf/stream".into(),
+            status: "/ssf/status".into(),
+            add_subject: "/ssf/subjects:add".into(),
+            remove_subject: "/ssf/subjects:remove".into(),
+            verification: "/ssf/verify".into(),
+            poll: "/ssf/poll".into(),
+        }
+    }
+}
+
+/// Transmitter settings.
+#[derive(Debug, Clone)]
+pub struct TransmitterOptions {
+    /// Issuer identifier (`iss`), e.g. `https://tr.example.com`.
+    pub issuer: String,
+    /// Base URL for endpoint URLs (defaults to the issuer).
+    pub base_url: String,
+    pub paths: EndpointPaths,
+    /// Event types this transmitter can send.
+    pub events_supported: Vec<String>,
+    /// Delivery methods (default: push and poll).
+    pub delivery_methods: Vec<String>,
+    /// Allow more than one stream per receiver (otherwise create answers 409).
+    pub allow_multiple_streams: bool,
+    /// Behaviour of new streams (SSF 1.0 7.1 `default_subjects`).
+    pub default_subjects: DefaultSubjects,
+    /// Minimum seconds between verification requests (answered with 429).
+    pub min_verification_interval: Option<u64>,
+    /// Advertised `inactivity_timeout` (not enforced by the engine).
+    pub inactivity_timeout: Option<u64>,
+    pub critical_subject_members: Option<Vec<String>>,
+    pub authorization_schemes: Option<Vec<AuthorizationScheme>>,
+    /// How long a poll without `returnImmediately: true` waits for SETs.
+    pub long_poll_timeout: Duration,
+    /// Unacknowledged SETs are returned again after this many seconds.
+    pub redelivery_after_secs: i64,
+}
+
+impl TransmitterOptions {
+    /// Defaults: all CAEP/RISC/SSF event types, push+poll, `default_subjects: NONE`.
+    pub fn new(issuer: impl Into<String>) -> Self {
+        let issuer = issuer.into();
+        TransmitterOptions {
+            base_url: issuer.trim_end_matches('/').to_string(),
+            issuer,
+            paths: EndpointPaths::default(),
+            events_supported: crate::event::uri::ALL
+                .iter()
+                .filter(|u| **u != crate::event::uri::VERIFICATION && **u != crate::event::uri::STREAM_UPDATED)
+                .map(|s| s.to_string())
+                .collect(),
+            delivery_methods: vec![DELIVERY_PUSH.into(), DELIVERY_POLL.into()],
+            allow_multiple_streams: true,
+            default_subjects: DefaultSubjects::None,
+            min_verification_interval: None,
+            inactivity_timeout: None,
+            critical_subject_members: None,
+            authorization_schemes: None,
+            long_poll_timeout: Duration::from_secs(30),
+            redelivery_after_secs: 60,
+        }
+    }
+}
+
+/// Outcome of [`Transmitter::publish`].
+#[derive(Debug, Default)]
+pub struct PublishReport {
+    /// (stream_id, jti) pushed successfully.
+    pub pushed: Vec<(String, String)>,
+    /// (stream_id, jti) queued for polling.
+    pub queued: Vec<(String, String)>,
+    /// (stream_id, jti) held because the stream is paused.
+    pub held: Vec<(String, String)>,
+    /// (stream_id, error) push failures.
+    pub failed: Vec<(String, PushError)>,
+}
+
+/// The transmitter engine.
+pub struct Transmitter<S: StreamStore> {
+    opts: TransmitterOptions,
+    store: S,
+    signer: SetSigner,
+    pusher: Option<Arc<dyn SetPusher>>,
+    notify: Mutex<HashMap<String, Arc<Notify>>>,
+    errors: Mutex<HashMap<String, Vec<(String, SetErrorResponse)>>>,
+}
+
+impl<S: StreamStore> std::fmt::Debug for Transmitter<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Transmitter").field("issuer", &self.opts.issuer).finish_non_exhaustive()
+    }
+}
+
+fn intersect(supported: &[String], requested: Option<&Vec<String>>) -> Vec<String> {
+    match requested {
+        None => Vec::new(),
+        Some(r) => supported.iter().filter(|s| r.contains(s)).cloned().collect(),
+    }
+}
+
+impl<S: StreamStore> Transmitter<S> {
+    /// Create an engine. Without a pusher, push streams cannot be served (events
+    /// for them are reported as failed); poll streams work regardless.
+    pub fn new(opts: TransmitterOptions, store: S, signer: SetSigner) -> Self {
+        Transmitter {
+            opts,
+            store,
+            signer,
+            pusher: None,
+            notify: Mutex::new(HashMap::new()),
+            errors: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Set the push transport.
+    pub fn with_pusher(mut self, pusher: Arc<dyn SetPusher>) -> Self {
+        self.pusher = Some(pusher);
+        self
+    }
+
+    pub fn options(&self) -> &TransmitterOptions {
+        &self.opts
+    }
+
+    pub fn store(&self) -> &S {
+        &self.store
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.opts.base_url, path)
+    }
+
+    /// Transmitter Configuration Metadata (SSF 1.0 7.1) for `/.well-known/ssf-configuration`.
+    pub fn configuration(&self) -> TransmitterConfiguration {
+        let p = &self.opts.paths;
+        TransmitterConfiguration {
+            spec_version: Some("1_0".into()),
+            issuer: self.opts.issuer.clone(),
+            jwks_uri: Some(self.url(&p.jwks)),
+            delivery_methods_supported: Some(self.opts.delivery_methods.clone()),
+            configuration_endpoint: Some(self.url(&p.configuration)),
+            status_endpoint: Some(self.url(&p.status)),
+            add_subject_endpoint: Some(self.url(&p.add_subject)),
+            remove_subject_endpoint: Some(self.url(&p.remove_subject)),
+            verification_endpoint: Some(self.url(&p.verification)),
+            critical_subject_members: self.opts.critical_subject_members.clone().filter(|v| !v.is_empty()),
+            authorization_schemes: self.opts.authorization_schemes.clone().filter(|v| !v.is_empty()),
+            default_subjects: Some(self.opts.default_subjects.clone()),
+            extra: Default::default(),
+        }
+    }
+
+    /// Public signing keys for `jwks_uri`.
+    pub fn jwks(&self) -> Result<JwkSet, SetError> {
+        self.signer.jwks()
+    }
+
+    async fn owned(&self, ctx: &ReceiverContext, stream_id: &str) -> Result<StreamRecord, ApiError> {
+        match self.store.get(stream_id).await? {
+            Some(r) if r.owner == ctx.receiver_id => Ok(r),
+            _ => Err(ApiError::not_found()),
+        }
+    }
+
+    async fn touch(&self, mut rec: StreamRecord) -> Result<StreamRecord, ApiError> {
+        rec.last_activity = now();
+        self.store.update(rec.clone()).await?;
+        Ok(rec)
+    }
+
+    fn resolve_delivery(&self, stream_id: &str, d: Option<Delivery>) -> Result<Delivery, ApiError> {
+        // SSF 8.1.1.1: without `delivery`, assume poll.
+        let mut d = d.unwrap_or_else(Delivery::poll);
+        if !self.opts.delivery_methods.contains(&d.method) {
+            return Err(ApiError::bad_request(format!("delivery method {} not supported", d.method)));
+        }
+        if d.is_push() {
+            let ep = d
+                .endpoint_url
+                .as_deref()
+                .ok_or_else(|| ApiError::bad_request("push delivery requires endpoint_url"))?;
+            url::Url::parse(ep).map_err(|e| ApiError::bad_request(format!("endpoint_url: {e}")))?;
+        } else if d.is_poll() {
+            // The poll endpoint_url is supplied by the transmitter.
+            d.endpoint_url = Some(format!("{}/{}", self.url(&self.opts.paths.poll), stream_id));
+            d.authorization_header = None;
+        }
+        Ok(d)
+    }
+
+    /// Create a stream (SSF 1.0 8.1.1.1). Returns the configuration for a 201 response.
+    pub async fn create_stream(
+        &self,
+        ctx: &ReceiverContext,
+        req: StreamConfigRequest,
+    ) -> Result<StreamConfiguration, ApiError> {
+        if !self.opts.allow_multiple_streams && !self.store.list(Some(&ctx.receiver_id)).await?.is_empty() {
+            return Err(ApiError::new(409, "transmitter does not support multiple streams per receiver"));
+        }
+        let stream_id = uuid::Uuid::new_v4().simple().to_string();
+        let delivery = self.resolve_delivery(&stream_id, req.delivery)?;
+        let config = StreamConfiguration {
+            stream_id: stream_id.clone(),
+            iss: self.opts.issuer.clone(),
+            aud: ctx.audience.clone(),
+            events_supported: Some(self.opts.events_supported.clone()),
+            events_delivered: intersect(&self.opts.events_supported, req.events_requested.as_ref()),
+            events_requested: req.events_requested,
+            delivery,
+            min_verification_interval: self.opts.min_verification_interval,
+            description: req.description,
+            inactivity_timeout: self.opts.inactivity_timeout,
+            extra: Default::default(),
+        };
+        self.store
+            .insert(StreamRecord {
+                config: config.clone(),
+                owner: ctx.receiver_id.clone(),
+                status: StreamState::Enabled,
+                reason: None,
+                subjects: Vec::new(),
+                removed: Vec::new(),
+                last_verification: None,
+                last_activity: now(),
+            })
+            .await?;
+        Ok(config)
+    }
+
+    /// Read one stream (SSF 1.0 8.1.1.2 with `stream_id`).
+    pub async fn get_stream(&self, ctx: &ReceiverContext, stream_id: &str) -> Result<StreamConfiguration, ApiError> {
+        let rec = self.owned(ctx, stream_id).await?;
+        Ok(self.touch(rec).await?.config)
+    }
+
+    /// List the receiver's streams (SSF 1.0 8.1.1.2 without `stream_id`).
+    pub async fn list_streams(&self, ctx: &ReceiverContext) -> Result<Vec<StreamConfiguration>, ApiError> {
+        Ok(self
+            .store
+            .list(Some(&ctx.receiver_id))
+            .await?
+            .into_iter()
+            .map(|r| r.config)
+            .collect())
+    }
+
+    fn check_transmitter_supplied(cur: &StreamConfiguration, req: &StreamConfigRequest) -> Result<(), ApiError> {
+        let mismatch = |name: &str| Err(ApiError::bad_request(format!("{name} does not match the transmitter value")));
+        if req.iss.as_ref().is_some_and(|v| *v != cur.iss) {
+            return mismatch("iss");
+        }
+        if req.aud.as_ref().is_some_and(|v| *v != cur.aud) {
+            return mismatch("aud");
+        }
+        if req.events_supported.is_some() && req.events_supported != cur.events_supported {
+            return mismatch("events_supported");
+        }
+        if req.events_delivered.as_ref().is_some_and(|v| *v != cur.events_delivered) {
+            return mismatch("events_delivered");
+        }
+        if req.min_verification_interval.is_some() && req.min_verification_interval != cur.min_verification_interval {
+            return mismatch("min_verification_interval");
+        }
+        if req.inactivity_timeout.is_some() && req.inactivity_timeout != cur.inactivity_timeout {
+            return mismatch("inactivity_timeout");
+        }
+        Ok(())
+    }
+
+    /// Update a stream (PATCH, SSF 1.0 8.1.1.3): only present receiver-supplied
+    /// members change.
+    pub async fn update_stream(
+        &self,
+        ctx: &ReceiverContext,
+        req: StreamConfigRequest,
+    ) -> Result<StreamConfiguration, ApiError> {
+        let id = req.stream_id.clone().ok_or_else(|| ApiError::bad_request("stream_id is required"))?;
+        let mut rec = self.owned(ctx, &id).await?;
+        Self::check_transmitter_supplied(&rec.config, &req)?;
+        if let Some(d) = req.delivery {
+            rec.config.delivery = self.resolve_delivery(&id, Some(d))?;
+        }
+        if let Some(er) = req.events_requested {
+            rec.config.events_delivered = intersect(&self.opts.events_supported, Some(&er));
+            rec.config.events_requested = Some(er);
+        }
+        if let Some(desc) = req.description {
+            rec.config.description = Some(desc);
+        }
+        Ok(self.touch(rec).await?.config)
+    }
+
+    /// Replace a stream (PUT, SSF 1.0 8.1.1.4): missing receiver-supplied members
+    /// are deleted.
+    pub async fn replace_stream(
+        &self,
+        ctx: &ReceiverContext,
+        req: StreamConfigRequest,
+    ) -> Result<StreamConfiguration, ApiError> {
+        let id = req.stream_id.clone().ok_or_else(|| ApiError::bad_request("stream_id is required"))?;
+        let mut rec = self.owned(ctx, &id).await?;
+        Self::check_transmitter_supplied(&rec.config, &req)?;
+        rec.config.delivery = self.resolve_delivery(&id, req.delivery)?;
+        rec.config.events_delivered = intersect(&self.opts.events_supported, req.events_requested.as_ref());
+        rec.config.events_requested = req.events_requested;
+        rec.config.description = req.description;
+        Ok(self.touch(rec).await?.config)
+    }
+
+    /// Delete a stream (SSF 1.0 8.1.1.5).
+    pub async fn delete_stream(&self, ctx: &ReceiverContext, stream_id: &str) -> Result<(), ApiError> {
+        self.owned(ctx, stream_id).await?;
+        self.store.delete(stream_id).await?;
+        self.notify.lock().expect("notify map").remove(stream_id);
+        Ok(())
+    }
+
+    /// Read stream status (SSF 1.0 8.1.2.1).
+    pub async fn get_status(&self, ctx: &ReceiverContext, stream_id: &str) -> Result<StreamStatus, ApiError> {
+        let rec = self.touch(self.owned(ctx, stream_id).await?).await?;
+        Ok(StreamStatus {
+            stream_id: rec.config.stream_id,
+            status: rec.status,
+            reason: rec.reason,
+        })
+    }
+
+    /// Update stream status on the receiver's request (SSF 1.0 8.1.2.2).
+    pub async fn update_status(&self, ctx: &ReceiverContext, req: StreamStatus) -> Result<StreamStatus, ApiError> {
+        if !req.status.is_known() {
+            return Err(ApiError::bad_request("status must be enabled, paused or disabled"));
+        }
+        let rec = self.owned(ctx, &req.stream_id).await?;
+        self.apply_status(rec, req.status.clone(), req.reason.clone()).await?;
+        Ok(req)
+    }
+
+    async fn apply_status(&self, mut rec: StreamRecord, status: StreamState, reason: Option<String>) -> Result<(), ApiError> {
+        let id = rec.config.stream_id.clone();
+        rec.status = status.clone();
+        rec.reason = reason;
+        let rec = self.touch(rec).await?;
+        match status {
+            StreamState::Enabled => {
+                for held in self.store.take_held(&id).await? {
+                    self.dispatch(&rec, held.jti, held.token).await;
+                }
+            }
+            StreamState::Disabled => {
+                // Disabled streams do not hold events.
+                self.store.take_held(&id).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Transmitter-initiated status change (SSF 1.0 8.1.5): sends a stream-updated
+    /// event before pausing/disabling, or after re-enabling.
+    pub async fn set_status(
+        &self,
+        stream_id: &str,
+        status: StreamState,
+        reason: Option<String>,
+    ) -> Result<PublishReport, ApiError> {
+        let rec = self.store.get(stream_id).await?.ok_or_else(ApiError::not_found)?;
+        let event = SecEvent::StreamUpdated(StreamUpdated {
+            status: StreamStateField(status.clone()),
+            reason: reason.clone(),
+            ..Default::default()
+        });
+        let mut report = PublishReport::default();
+        if status == StreamState::Enabled {
+            self.apply_status(rec, status, reason).await?;
+            let rec = self.store.get(stream_id).await?.ok_or_else(ApiError::not_found)?;
+            self.send_stream_event(&rec, &event, &mut report).await?;
+        } else {
+            let mut active = rec.clone();
+            active.status = StreamState::Enabled;
+            self.send_stream_event(&active, &event, &mut report).await?;
+            self.apply_status(rec, status, reason).await?;
+        }
+        Ok(report)
+    }
+
+    async fn send_stream_event(
+        &self,
+        rec: &StreamRecord,
+        event: &SecEvent,
+        report: &mut PublishReport,
+    ) -> Result<(), ApiError> {
+        let subject = SubjectId::opaque(rec.config.stream_id.clone());
+        let claims = SetBuilder::new(self.opts.issuer.clone())
+            .audience(rec.config.aud.clone())
+            .subject(subject)
+            .event(event)
+            .build();
+        let jti = claims.jti.clone().unwrap_or_default();
+        let token = self.signer.sign(&claims)?;
+        let outcome = self.dispatch(rec, jti.clone(), token).await;
+        outcome.record(&rec.config.stream_id, jti, report);
+        Ok(())
+    }
+
+    fn validate_subject(subject: &SubjectId) -> Result<(), ApiError> {
+        let problems = subject.validate();
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(ApiError::bad_request(problems.join("; ")))
+        }
+    }
+
+    /// Add a subject (SSF 1.0 8.1.3.2). Answer with an empty 200.
+    pub async fn add_subject(&self, ctx: &ReceiverContext, req: AddSubjectRequest) -> Result<(), ApiError> {
+        Self::validate_subject(&req.subject)?;
+        let mut rec = self.owned(ctx, &req.stream_id).await?;
+        rec.removed.retain(|s| *s != req.subject);
+        if !rec.subjects.contains(&req.subject) {
+            rec.subjects.push(req.subject);
+        }
+        self.touch(rec).await?;
+        Ok(())
+    }
+
+    /// Remove a subject (SSF 1.0 8.1.3.3). Answer with 204.
+    pub async fn remove_subject(&self, ctx: &ReceiverContext, req: RemoveSubjectRequest) -> Result<(), ApiError> {
+        Self::validate_subject(&req.subject)?;
+        let mut rec = self.owned(ctx, &req.stream_id).await?;
+        rec.subjects.retain(|s| *s != req.subject);
+        if !rec.removed.contains(&req.subject) {
+            rec.removed.push(req.subject);
+        }
+        self.touch(rec).await?;
+        Ok(())
+    }
+
+    /// Trigger a verification event (SSF 1.0 8.1.4.2). Answer with 204.
+    /// Returns 429 if `min_verification_interval` is not respected.
+    pub async fn request_verification(
+        &self,
+        ctx: &ReceiverContext,
+        req: VerificationRequest,
+    ) -> Result<PublishReport, ApiError> {
+        let mut rec = self.owned(ctx, &req.stream_id).await?;
+        let t = now();
+        if let (Some(min), Some(last)) = (self.opts.min_verification_interval, rec.last_verification) {
+            if t - last < min as i64 {
+                return Err(ApiError::new(429, "verification requested too frequently"));
+            }
+        }
+        rec.last_verification = Some(t);
+        let rec = self.touch(rec).await?;
+        let event = SecEvent::Verification(Verification {
+            state: req.state,
+            ..Default::default()
+        });
+        let mut report = PublishReport::default();
+        self.send_stream_event(&rec, &event, &mut report).await?;
+        Ok(report)
+    }
+
+    /// Whether an event about `subject` should be sent on this stream.
+    pub fn stream_wants_subject(&self, rec: &StreamRecord, subject: &SubjectId) -> bool {
+        match self.opts.default_subjects {
+            DefaultSubjects::All => !rec.removed.iter().any(|r| r.matches(subject)),
+            _ => rec.subjects.iter().any(|s| s.matches(subject)),
+        }
+    }
+
+    /// Publish an event about `subject` to every stream that has it in
+    /// `events_delivered`, wants the subject, and is not disabled.
+    pub async fn publish(
+        &self,
+        event: &SecEvent,
+        subject: &SubjectId,
+        txn: Option<String>,
+    ) -> Result<PublishReport, ApiError> {
+        let mut report = PublishReport::default();
+        for rec in self.store.list(None).await? {
+            if rec.status == StreamState::Disabled
+                || !rec.config.events_delivered.iter().any(|e| e == event.event_type())
+                || !self.stream_wants_subject(&rec, subject)
+            {
+                continue;
+            }
+            let mut b = SetBuilder::new(self.opts.issuer.clone())
+                .audience(rec.config.aud.clone())
+                .subject(subject.clone())
+                .event(event);
+            if let Some(t) = &txn {
+                b = b.txn(t.clone());
+            }
+            let claims = b.build();
+            let jti = claims.jti.clone().unwrap_or_default();
+            let token = self.signer.sign(&claims)?;
+            let outcome = self.dispatch(&rec, jti.clone(), token).await;
+            outcome.record(&rec.config.stream_id, jti, &mut report);
+        }
+        Ok(report)
+    }
+
+    fn notifier(&self, stream_id: &str) -> Arc<Notify> {
+        self.notify
+            .lock()
+            .expect("notify map")
+            .entry(stream_id.to_string())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    async fn dispatch(&self, rec: &StreamRecord, jti: String, token: String) -> Dispatch {
+        let id = &rec.config.stream_id;
+        let queued = QueuedSet {
+            jti,
+            token,
+            delivered_at: None,
+        };
+        match rec.status {
+            StreamState::Disabled => Dispatch::Dropped,
+            StreamState::Paused => match self.store.hold(id, queued).await {
+                Ok(()) => Dispatch::Held,
+                Err(e) => Dispatch::Failed(PushError::Transport(e.to_string())),
+            },
+            _ if rec.config.delivery.is_poll() => match self.store.enqueue(id, queued).await {
+                Ok(()) => {
+                    self.notifier(id).notify_waiters();
+                    Dispatch::Queued
+                }
+                Err(e) => Dispatch::Failed(PushError::Transport(e.to_string())),
+            },
+            _ => {
+                let Some(pusher) = &self.pusher else {
+                    return Dispatch::Failed(PushError::Transport("no push transport configured".into()));
+                };
+                let Some(ep) = rec.config.delivery.endpoint_url.as_deref() else {
+                    return Dispatch::Failed(PushError::Transport("stream has no endpoint_url".into()));
+                };
+                match pusher
+                    .push(ep, rec.config.delivery.authorization_header.as_deref(), &queued.token)
+                    .await
+                {
+                    Ok(()) => Dispatch::Pushed,
+                    Err(e) => {
+                        if let PushError::Rejected(r) = &e {
+                            self.record_error(id, &queued.jti, r.clone());
+                        }
+                        Dispatch::Failed(e)
+                    }
+                }
+            }
+        }
+    }
+
+    fn record_error(&self, stream_id: &str, jti: &str, err: SetErrorResponse) {
+        let mut m = self.errors.lock().expect("error log");
+        let v = m.entry(stream_id.to_string()).or_default();
+        v.push((jti.to_string(), err));
+        if v.len() > 100 {
+            v.remove(0);
+        }
+    }
+
+    /// Recent SET errors reported by the receiver (push 400 bodies and poll `setErrs`).
+    pub fn delivery_errors(&self, stream_id: &str) -> Vec<(String, SetErrorResponse)> {
+        self.errors.lock().expect("error log").get(stream_id).cloned().unwrap_or_default()
+    }
+
+    /// Handle a poll request (RFC 8936) for `stream_id`.
+    pub async fn poll(&self, ctx: &ReceiverContext, stream_id: &str, req: PollRequest) -> Result<PollResponse, ApiError> {
+        let rec = self.touch(self.owned(ctx, stream_id).await?).await?;
+        if !rec.config.delivery.is_poll() {
+            return Err(ApiError::bad_request("stream does not use poll delivery"));
+        }
+        let mut done: Vec<String> = req.ack.clone().unwrap_or_default();
+        if let Some(errs) = &req.set_errs {
+            for (jti, e) in errs {
+                self.record_error(stream_id, jti, e.clone());
+                done.push(jti.clone());
+            }
+        }
+        if !done.is_empty() {
+            self.store.ack(stream_id, &done).await?;
+        }
+        if req.max_events == Some(0) {
+            return Ok(PollResponse::default());
+        }
+        let max = req.max_events.map(|m| m as usize);
+        let notified = self.notifier(stream_id);
+        let wait = notified.notified();
+        tokio::pin!(wait);
+        wait.as_mut().enable();
+        let t = now();
+        let (mut sets, mut more) = self
+            .store
+            .fetch(stream_id, max, t, t - self.opts.redelivery_after_secs)
+            .await?;
+        if sets.is_empty() && req.return_immediately != Some(true) {
+            let _ = tokio::time::timeout(self.opts.long_poll_timeout, wait).await;
+            let t = now();
+            (sets, more) = self
+                .store
+                .fetch(stream_id, max, t, t - self.opts.redelivery_after_secs)
+                .await?;
+        }
+        let sets: BTreeMap<String, String> = sets.into_iter().map(|s| (s.jti, s.token)).collect();
+        Ok(PollResponse {
+            sets,
+            more_available: more.then_some(true),
+        })
+    }
+}
+
+enum Dispatch {
+    Pushed,
+    Queued,
+    Held,
+    Dropped,
+    Failed(PushError),
+}
+
+impl Dispatch {
+    fn record(self, stream_id: &str, jti: String, r: &mut PublishReport) {
+        let id = stream_id.to_string();
+        match self {
+            Dispatch::Pushed => r.pushed.push((id, jti)),
+            Dispatch::Queued => r.queued.push((id, jti)),
+            Dispatch::Held => r.held.push((id, jti)),
+            Dispatch::Dropped => {}
+            Dispatch::Failed(e) => r.failed.push((id, e)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
