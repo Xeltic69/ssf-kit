@@ -183,7 +183,7 @@ fn pretty(v: &impl serde::Serialize) -> String {
 fn summarize(claims: &Value) -> Vec<String> {
     let mut notes = Vec::new();
     match serde_json::from_value::<ssf_kit::SetClaims>(claims.clone()) {
-        Err(e) => notes.push(format!("claims do not parse: {e}")),
+        Err(e) => notes.push(format!("problem: claims do not parse as an SSF SET: {e}")),
         Ok(c) => {
             match c.typed_events() {
                 Ok(evs) => {
@@ -241,14 +241,22 @@ async fn run(cli: Cli) -> Result<bool, String> {
             println!("header:\n{}", pretty(&header));
             println!("claims:\n{}", pretty(&claims));
             println!("signature: NOT verified (use `ssf verify`)");
-            let notes = summarize(&claims);
-            let bad = notes.iter().any(|n| n.starts_with("problem"));
-            if header.typ.as_deref().map(str::to_ascii_lowercase).as_deref() != Some("secevent+jwt") {
-                println!(
-                    "problem: typ header is {:?}, SSF requires secevent+jwt",
-                    header.typ
+            let mut notes = summarize(&claims);
+            let typ = header.typ.as_deref().map(str::to_ascii_lowercase);
+            if !matches!(
+                typ.as_deref(),
+                Some("secevent+jwt") | Some("application/secevent+jwt")
+            ) {
+                notes.insert(
+                    0,
+                    format!(
+                        "problem: typ header is {:?}, SSF requires secevent+jwt",
+                        header.typ
+                    ),
                 );
             }
+            // Exit non-zero when any structural problem was reported.
+            let bad = notes.iter().any(|n| n.starts_with("problem"));
             for n in notes {
                 println!("{n}");
             }
