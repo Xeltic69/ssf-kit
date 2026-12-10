@@ -1,8 +1,11 @@
 # ssf-kit
 
 [![CI](https://github.com/Xeltic69/ssf-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/Xeltic69/ssf-kit/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Xeltic69/ssf-kit?sort=semver)](https://github.com/Xeltic69/ssf-kit/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Language](https://img.shields.io/github/languages/top/Xeltic69/ssf-kit)
+[![Last commit](https://img.shields.io/github/last-commit/Xeltic69/ssf-kit)](https://github.com/Xeltic69/ssf-kit/commits/main)
 ![status: alpha](https://img.shields.io/badge/status-alpha-orange)
-![license: MIT](https://img.shields.io/badge/license-MIT-blue)
 
 A Rust crate and CLI for the OpenID **Shared Signals Framework 1.0**, **CAEP 1.0** and **RISC 1.0**
 (all Final, September 2025), for both sides of the wire. It gives you typed models for every event,
