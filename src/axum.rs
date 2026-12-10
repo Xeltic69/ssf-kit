@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::config::{WELL_KNOWN_SSF, well_known_url};
-use crate::delivery::SetReceiver;
+use crate::delivery::{SetErrorCode, SetErrorResponse, SetReceiver};
 use crate::transmitter::{ApiError, Authenticator, ReceiverContext, StreamStore, Transmitter};
 
 struct TxState<S: StreamStore> {
@@ -252,27 +252,40 @@ async fn push_endpoint(State(st): State<Arc<RxState>>, h: HeaderMap, body: Bytes
     if let Some(expected) = &st.authorization {
         let got = h.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
         if got != Some(expected.as_str()) {
-            return StatusCode::UNAUTHORIZED.into_response();
+            // RFC 8935 2.3/2.4 and Figure 4: a transmitter that cannot be authenticated
+            // gets 400 with err "authentication_failed" (not a bare 401).
+            let description = if got.is_none() {
+                "missing Authorization header"
+            } else {
+                "Authorization header not accepted"
+            };
+            return set_error(SetErrorResponse::new(
+                SetErrorCode::AuthenticationFailed,
+                description,
+            ));
         }
     }
     let ct = h.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok());
     let outcome = st.receiver.handle_push(ct, &body);
     match outcome.error {
         None => StatusCode::ACCEPTED.into_response(),
-        Some(err) => {
-            // RFC 8935 2.3: JSON body plus Content-Language.
-            let mut r = (StatusCode::BAD_REQUEST, axum::Json(err)).into_response();
-            r.headers_mut()
-                .insert(header::CONTENT_LANGUAGE, HeaderValue::from_static("en"));
-            r
-        }
+        Some(err) => set_error(err),
     }
+}
+
+/// RFC 8935 2.3 error response: 400, JSON body, Content-Language.
+fn set_error(err: SetErrorResponse) -> Response {
+    let mut r = (StatusCode::BAD_REQUEST, axum::Json(err)).into_response();
+    r.headers_mut()
+        .insert(header::CONTENT_LANGUAGE, HeaderValue::from_static("en"));
+    r
 }
 
 /// Router with an RFC 8935 push endpoint at `path`. Accepted SETs are forwarded to
 /// the [`SetReceiver`]'s sink. If `authorization` is set, requests must carry exactly
 /// this `Authorization` header (the value given to the transmitter as the stream's
-/// `authorization_header`), otherwise they get 401.
+/// `authorization_header`); otherwise they get `400` with `err: authentication_failed`
+/// as in RFC 8935 Figure 4.
 pub fn receiver_router(path: &str, receiver: Arc<SetReceiver>, authorization: Option<String>) -> Router {
     Router::new()
         .route(path, post(push_endpoint))

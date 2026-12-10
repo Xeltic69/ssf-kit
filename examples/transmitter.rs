@@ -12,6 +12,7 @@ use axum::extract::{Query, State};
 use axum::routing::post;
 use ssf_kit::Algorithm;
 use ssf_kit::config::DefaultSubjects;
+use ssf_kit::delivery::EndpointPolicy;
 use ssf_kit::delivery::push::PushClient;
 use ssf_kit::transmitter::{MemoryStore, ReceiverContext, StaticBearerAuth, Transmitter, TransmitterOptions};
 use ssf_kit::{Audience, SecEvent, SetSigner, SubjectId};
@@ -23,10 +24,15 @@ async fn main() {
     let addr = std::env::var("SSF_ADDR").unwrap_or_else(|_| "127.0.0.1:8080".into());
     let issuer = format!("http://{addr}");
     let mut opts = TransmitterOptions::new(&issuer);
+    // Local development only: allow http:// and loopback push endpoints.
+    opts.endpoint_policy = EndpointPolicy::allow_local_development();
     opts.default_subjects = DefaultSubjects::None;
     let signer = SetSigner::from_pem(Algorithm::ES256, KEY, Some("example-key".into())).expect("key");
-    let engine =
-        Arc::new(Transmitter::new(opts, MemoryStore::new(), signer).with_pusher(Arc::new(PushClient::new())));
+    let engine = Arc::new(
+        Transmitter::new(opts, MemoryStore::new(), signer).with_pusher(Arc::new(PushClient::with_policy(
+            EndpointPolicy::allow_local_development(),
+        ))),
+    );
     let auth = StaticBearerAuth::new().with_token(
         "receiver-token",
         ReceiverContext {

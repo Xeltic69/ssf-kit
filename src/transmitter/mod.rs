@@ -12,6 +12,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use jsonwebtoken::jwk::JwkSet;
 use tokio::sync::Notify;
 
@@ -20,7 +21,7 @@ pub use store::{MemoryStore, QueuedSet, StoreError, StreamRecord, StreamStore};
 use crate::config::{
     AuthorizationScheme, DELIVERY_POLL, DELIVERY_PUSH, DefaultSubjects, TransmitterConfiguration,
 };
-use crate::delivery::{PollRequest, PollResponse, PushError, SetErrorResponse};
+use crate::delivery::{EndpointPolicy, PollRequest, PollResponse, PushError, SetErrorResponse};
 use crate::event::{SecEvent, StreamState, StreamStateField, StreamUpdated, Verification};
 use crate::set::{Audience, SetBuilder, SetError, SetSigner, now};
 use crate::stream::{
@@ -176,6 +177,11 @@ pub struct TransmitterOptions {
     pub long_poll_timeout: Duration,
     /// Unacknowledged SETs are returned again after this many seconds.
     pub redelivery_after_secs: i64,
+    /// Which push endpoints receivers may configure (default: https and public
+    /// addresses only). Use the same policy for the `PushClient`.
+    pub endpoint_policy: EndpointPolicy,
+    /// Maximum number of concurrent push deliveries in one `publish` call.
+    pub max_concurrent_pushes: usize,
 }
 
 impl TransmitterOptions {
@@ -196,12 +202,14 @@ impl TransmitterOptions {
             delivery_methods: vec![DELIVERY_PUSH.into(), DELIVERY_POLL.into()],
             allow_multiple_streams: true,
             default_subjects: DefaultSubjects::None,
-            min_verification_interval: None,
+            min_verification_interval: Some(60),
             inactivity_timeout: None,
             critical_subject_members: None,
             authorization_schemes: None,
             long_poll_timeout: Duration::from_secs(30),
             redelivery_after_secs: 60,
+            endpoint_policy: EndpointPolicy::strict(),
+            max_concurrent_pushes: 16,
         }
     }
 }
@@ -332,7 +340,10 @@ impl<S: StreamStore> Transmitter<S> {
                 .endpoint_url
                 .as_deref()
                 .ok_or_else(|| ApiError::bad_request("push delivery requires endpoint_url"))?;
-            url::Url::parse(ep).map_err(|e| ApiError::bad_request(format!("endpoint_url: {e}")))?;
+            self.opts
+                .endpoint_policy
+                .check_url(ep)
+                .map_err(ApiError::bad_request)?;
         } else if d.is_poll() {
             // The poll endpoint_url is supplied by the transmitter.
             d.endpoint_url = Some(format!("{}/{}", self.url(&self.opts.paths.poll), stream_id));
@@ -672,6 +683,7 @@ impl<S: StreamStore> Transmitter<S> {
         txn: Option<String>,
     ) -> Result<PublishReport, ApiError> {
         let mut report = PublishReport::default();
+        let mut jobs = Vec::new();
         for rec in self.store.list(None).await? {
             if rec.status == StreamState::Disabled
                 || !rec
@@ -693,8 +705,19 @@ impl<S: StreamStore> Transmitter<S> {
             let claims = b.build();
             let jti = claims.jti.clone().unwrap_or_default();
             let token = self.signer.sign(&claims)?;
-            let outcome = self.dispatch(&rec, jti.clone(), token).await;
-            outcome.record(&rec.config.stream_id, jti, &mut report);
+            jobs.push((rec, jti, token));
+        }
+        // Deliver concurrently (bounded) so one slow receiver does not delay the others.
+        let results: Vec<(String, String, Dispatch)> = futures_util::stream::iter(jobs)
+            .map(|(rec, jti, token)| async move {
+                let d = self.dispatch(&rec, jti.clone(), token).await;
+                (rec.config.stream_id, jti, d)
+            })
+            .buffer_unordered(self.opts.max_concurrent_pushes.max(1))
+            .collect()
+            .await;
+        for (stream_id, jti, d) in results {
+            d.record(&stream_id, jti, &mut report);
         }
         Ok(report)
     }

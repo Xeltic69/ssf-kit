@@ -7,9 +7,12 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 
+pub use policy::EndpointPolicy;
+
 use crate::event::SecEvent;
 use crate::set::{SET_MEDIA_TYPE, SetVerifier, VerifiedSet};
 
+pub mod policy;
 #[cfg(feature = "client")]
 pub mod poll;
 #[cfg(feature = "client")]
@@ -238,6 +241,9 @@ pub enum PushError {
     /// Network or TLS failure.
     #[error("transport error: {0}")]
     Transport(String),
+    /// The endpoint is not allowed by the [`EndpointPolicy`] (nothing was sent).
+    #[error("endpoint blocked by policy: {0}")]
+    Blocked(String),
 }
 
 impl PushError {
@@ -246,7 +252,7 @@ impl PushError {
     /// 408 and 429 are treated as transient.
     pub fn is_retryable(&self) -> bool {
         match self {
-            PushError::Rejected(_) => false,
+            PushError::Rejected(_) | PushError::Blocked(_) => false,
             PushError::Http(s) => *s >= 500 || *s == 408 || *s == 429,
             PushError::Transport(_) => true,
         }

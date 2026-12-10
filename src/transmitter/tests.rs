@@ -402,3 +402,110 @@ fn configuration_is_valid() {
         Some("https://tr.example.com/ssf/stream")
     );
 }
+
+struct SlowPusher {
+    delay: Duration,
+    calls: StdMutex<usize>,
+}
+
+impl SetPusher for SlowPusher {
+    fn push<'a>(
+        &'a self,
+        _e: &'a str,
+        _a: Option<&'a str>,
+        _s: &'a str,
+    ) -> BoxFuture<'a, Result<(), PushError>> {
+        Box::pin(async move {
+            tokio::time::sleep(self.delay).await;
+            *self.calls.lock().unwrap() += 1;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test]
+async fn slow_receivers_are_pushed_concurrently() {
+    // Regression: publish() used to push stream by stream, so N slow receivers cost N timeouts.
+    let p = Arc::new(SlowPusher {
+        delay: Duration::from_millis(400),
+        calls: StdMutex::new(0),
+    });
+    let mut o = TransmitterOptions::new(ISS);
+    o.default_subjects = DefaultSubjects::All;
+    let t =
+        Transmitter::new(o, MemoryStore::new(), SetSigner::hs256(b"k", None).unwrap()).with_pusher(p.clone());
+    for i in 0..5 {
+        t.create_stream(&ctx(&format!("r{i}")), push_req(&[uri::SESSION_REVOKED]))
+            .await
+            .unwrap();
+    }
+    let start = std::time::Instant::now();
+    let r = t
+        .publish(&SecEvent::session_revoked(None), &SubjectId::email("a@b"), None)
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(r.pushed.len(), 5);
+    assert_eq!(*p.calls.lock().unwrap(), 5);
+    assert!(
+        elapsed < Duration::from_millis(1500),
+        "sequential delivery took {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn ssrf_push_endpoints_rejected_by_default() {
+    let t = engine(Arc::default(), TransmitterOptions::new(ISS));
+    for ep in [
+        "http://rp.example.com/events",
+        "https://127.0.0.1/events",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/events",
+        "https://[::1]/events",
+        "https://100.64.1.1/events",
+    ] {
+        let req = StreamConfigRequest {
+            delivery: Some(Delivery::push(ep, None)),
+            ..Default::default()
+        };
+        assert_eq!(
+            t.create_stream(&ctx("a"), req).await.unwrap_err().status,
+            400,
+            "{ep}"
+        );
+    }
+    // PATCH cannot sneak an internal endpoint in either.
+    let c = t.create_stream(&ctx("a"), push_req(&[])).await.unwrap();
+    let patch = StreamConfigRequest {
+        stream_id: Some(c.stream_id),
+        delivery: Some(Delivery::push("https://192.168.0.10/x", None)),
+        ..Default::default()
+    };
+    assert_eq!(t.update_stream(&ctx("a"), patch).await.unwrap_err().status, 400);
+    // Explicit local-development opt-in allows it.
+    let mut o = TransmitterOptions::new(ISS);
+    o.endpoint_policy = EndpointPolicy::allow_local_development();
+    let dev = engine(Arc::default(), o);
+    let req = StreamConfigRequest {
+        delivery: Some(Delivery::push("http://127.0.0.1:8081/e", None)),
+        ..Default::default()
+    };
+    assert!(dev.create_stream(&ctx("a"), req).await.is_ok());
+}
+
+#[tokio::test]
+async fn default_min_verification_interval_is_60s() {
+    let t = engine(Arc::default(), TransmitterOptions::new(ISS));
+    assert_eq!(t.options().min_verification_interval, Some(60));
+    let c = t.create_stream(&ctx("a"), push_req(&[])).await.unwrap();
+    assert_eq!(c.min_verification_interval, Some(60));
+    let req = VerificationRequest {
+        stream_id: c.stream_id.clone(),
+        state: None,
+    };
+    t.request_verification(&ctx("a"), req.clone()).await.unwrap();
+    assert_eq!(
+        t.request_verification(&ctx("a"), req).await.unwrap_err().status,
+        429
+    );
+}
