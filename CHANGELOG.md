@@ -3,6 +3,30 @@
 All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow SemVer.
 
+## [0.3.1] - 2026-12-10
+
+### Fixed
+- A stream-updated (status) SET whose push failed was retained and could be replayed after a later
+  status change, e.g. an old "paused" event delivered after the receiver had re-enabled the stream.
+  Stream-updated SETs are no longer retained (SSF 1.0 Section 8.1.2.1 allows dropping held events that
+  later events make outdated).
+- Disabling a stream that is already paused (`set_status` or `InactivityAction::Disable`) no longer pushes
+  a stream-updated event over the paused stream (SSF 1.0 Section 8.1.2.1); `set_status` sends the
+  "before stopping" event only for streams that are enabled. Documented as README assumption 13.
+- `retry_retained` now stops at the first renewed retryable failure even when `retain_failed_pushes` is
+  off, and keeps that SET and all later ones in order, as documented. Previously it tried and dropped the
+  whole queue.
+- Deleting a stream (receiver `DELETE` or `InactivityAction::Delete`) wakes pending long polls, which now
+  answer 404 instead of waiting for `long_poll_timeout` and returning 200 with no SETs.
+- `inactivity_timeout = Some(0)` is rejected: new `TransmitterOptions::validate`, and `Transmitter::new`
+  panics on invalid options. Previously every stream expired on the first check.
+
+### Documentation
+- README: delivery order after a push outage (assumption 14), deleted streams and long polls
+  (assumption 15), and how `retain_failed_pushes` treats SETs already kept (assumption 12).
+- For the record: 0.3.0 added 8 tests in total (7 transmitter unit tests and 1 `FileStore` restart
+  test). This release adds 5 regression tests.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added

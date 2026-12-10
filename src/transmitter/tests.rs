@@ -786,3 +786,150 @@ async fn non_retryable_or_disabled_retention_drops_failed_pushes() {
     p.down.store(false, std::sync::atomic::Ordering::SeqCst);
     assert!(t.retry_retained().await.unwrap().pushed.is_empty());
 }
+
+// --- regressions for the 0.3.0 review ---
+
+#[tokio::test]
+async fn failed_stream_updated_is_not_replayed_after_receiver_re_enables() {
+    let p = Arc::new(FlakyPusher::default());
+    let mut o = inactive_opts(InactivityAction::Pause);
+    o.retain_failed_pushes = true;
+    let t =
+        Transmitter::new(o, MemoryStore::new(), SetSigner::hs256(b"k", None).unwrap()).with_pusher(p.clone());
+    let c = t.create_stream(&ctx("a"), push_req(&[])).await.unwrap();
+    let last = backdate(&t, &c.stream_id, 0).await;
+    p.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = t.expire_inactive_at(last + 100).await.unwrap();
+    assert_eq!(r.paused, vec![c.stream_id.clone()]);
+    assert_eq!((r.events.failed.len(), r.events.retained.len()), (1, 0));
+
+    // The receiver comes back and re-enables the stream: no stale "paused" event follows.
+    p.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    t.update_status(
+        &ctx("a"),
+        StreamStatus {
+            stream_id: c.stream_id.clone(),
+            status: StreamState::Enabled,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(p.sent.lock().unwrap().is_empty());
+    assert!(t.retry_retained().await.unwrap().pushed.is_empty());
+
+    // Same for an explicit transmitter-initiated pause whose push fails.
+    p.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = t
+        .set_status(&c.stream_id, StreamState::Paused, None)
+        .await
+        .unwrap();
+    assert_eq!((r.failed.len(), r.retained.len()), (1, 0));
+    assert!(t.store().take_held(&c.stream_id).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn disabling_a_paused_stream_sends_no_event() {
+    let p = Arc::new(RecordingPusher::default());
+    let t = engine(p.clone(), inactive_opts(InactivityAction::Disable));
+    let c = t.create_stream(&ctx("a"), push_req(&[])).await.unwrap();
+    t.update_status(
+        &ctx("a"),
+        StreamStatus {
+            stream_id: c.stream_id.clone(),
+            status: StreamState::Paused,
+            reason: None,
+        },
+    )
+    .await
+    .unwrap();
+    let last = backdate(&t, &c.stream_id, 0).await;
+    let r = t.expire_inactive_at(last + 100).await.unwrap();
+    assert_eq!(r.disabled, vec![c.stream_id.clone()]);
+    assert!(r.events.pushed.is_empty() && r.events.failed.is_empty());
+    assert!(p.sent.lock().unwrap().is_empty(), "no event over a paused stream");
+    assert_eq!(
+        t.store().get(&c.stream_id).await.unwrap().unwrap().status,
+        StreamState::Disabled
+    );
+}
+
+#[tokio::test]
+async fn retry_keeps_queue_in_order_when_retention_is_off() {
+    // Kept SETs from an earlier run (e.g. FileStore with retention on), retention now off.
+    let p = Arc::new(FlakyPusher::default());
+    let t = flaky_engine(p.clone(), false);
+    let c = t
+        .create_stream(&ctx("a"), push_req(&[uri::SESSION_REVOKED]))
+        .await
+        .unwrap();
+    let jtis: Vec<String> = (0..3).map(|i| format!("j{i}")).collect();
+    for j in &jtis {
+        t.store()
+            .hold(
+                &c.stream_id,
+                QueuedSet {
+                    jti: j.clone(),
+                    token: format!("tok-{j}"),
+                    delivered_at: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    p.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let r = t.retry_retained().await.unwrap();
+    assert_eq!(r.failed.len(), 1, "stops at the first renewed failure");
+    let held = t.store().take_held(&c.stream_id).await.unwrap();
+    let kept: Vec<String> = held.iter().map(|s| s.jti.clone()).collect();
+    assert_eq!(kept, jtis, "all SETs stay kept, in order");
+    for s in held {
+        t.store().hold(&c.stream_id, s).await.unwrap();
+    }
+    p.down.store(false, std::sync::atomic::Ordering::SeqCst);
+    let r = t.retry_retained().await.unwrap();
+    assert_eq!(r.pushed.len(), 3);
+    assert_eq!(
+        *p.sent.lock().unwrap(),
+        vec!["tok-j0".to_string(), "tok-j1".into(), "tok-j2".into()]
+    );
+}
+
+#[test]
+fn zero_inactivity_timeout_is_rejected() {
+    let mut o = TransmitterOptions::new(ISS);
+    assert!(o.validate().is_ok());
+    o.inactivity_timeout = Some(0);
+    assert!(o.validate().is_err());
+    let r = std::panic::catch_unwind(|| {
+        Transmitter::new(o, MemoryStore::new(), SetSigner::hs256(b"k", None).unwrap())
+    });
+    assert!(r.is_err());
+}
+
+#[tokio::test]
+async fn deleting_a_stream_wakes_pending_long_polls_with_404() {
+    for via_inactivity in [false, true] {
+        let mut o = inactive_opts(InactivityAction::Delete);
+        o.long_poll_timeout = Duration::from_secs(3);
+        let t = engine(Arc::default(), o);
+        let c = t
+            .create_stream(&ctx("a"), StreamConfigRequest::default())
+            .await
+            .unwrap();
+        let receiver = ctx("a");
+        let start = std::time::Instant::now();
+        let (polled, ()) = tokio::join!(t.poll(&receiver, &c.stream_id, PollRequest::default()), async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if via_inactivity {
+                let last = backdate(&t, &c.stream_id, 0).await;
+                let r = t.expire_inactive_at(last + 100).await.unwrap();
+                assert_eq!(r.deleted.len(), 1);
+            } else {
+                t.delete_stream(&ctx("a"), &c.stream_id).await.unwrap();
+            }
+        });
+        assert_eq!(polled.unwrap_err().status, 404);
+        assert!(start.elapsed() < Duration::from_secs(2), "woken, not timed out");
+    }
+}

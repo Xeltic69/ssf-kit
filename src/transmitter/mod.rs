@@ -170,7 +170,9 @@ pub struct TransmitterOptions {
     /// Minimum seconds between verification requests (answered with 429).
     pub min_verification_interval: Option<u64>,
     /// `inactivity_timeout` in seconds given to new streams (SSF 1.0 8.1.1). Enforced by
-    /// [`Transmitter::expire_inactive`], which the application calls periodically.
+    /// [`Transmitter::expire_inactive`], which the application calls periodically. Must be at
+    /// least 1 if set: `Some(0)` would expire every stream on the first check and is rejected by
+    /// [`TransmitterOptions::validate`] and [`Transmitter::new`].
     pub inactivity_timeout: Option<u64>,
     /// What [`Transmitter::expire_inactive`] does with an inactive stream (default: pause).
     pub inactivity_action: InactivityAction,
@@ -188,7 +190,11 @@ pub struct TransmitterOptions {
     /// Keep SETs whose push failed with a retryable error (transport error, 5xx, 408, 429,
     /// after the pusher's own retries) in the stream's held queue, so that
     /// [`Transmitter::retry_retained`] or re-enabling the stream delivers them later
-    /// (default: true). With a [`FileStore`] they survive restarts.
+    /// (default: true). With a [`FileStore`] they survive restarts. This only decides whether
+    /// a *new* failure is kept: SETs already in the held queue stay there until they are
+    /// delivered, rejected, or the stream is disabled or deleted, even after this is turned
+    /// off. Stream-updated (status) SETs are never retained, because a later status change
+    /// supersedes them and replaying them could report a stale status.
     pub retain_failed_pushes: bool,
 }
 
@@ -248,6 +254,15 @@ impl TransmitterOptions {
             retain_failed_pushes: true,
         }
     }
+
+    /// Check option values that [`Transmitter::new`] cannot accept. Currently:
+    /// `inactivity_timeout` must not be `Some(0)`.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.inactivity_timeout == Some(0) {
+            return Err("inactivity_timeout must be at least 1 second (or None)".into());
+        }
+        Ok(())
+    }
 }
 
 /// Outcome of [`Transmitter::publish`].
@@ -294,7 +309,14 @@ fn intersect(supported: &[String], requested: Option<&Vec<String>>) -> Vec<Strin
 impl<S: StreamStore> Transmitter<S> {
     /// Create an engine. Without a pusher, push streams cannot be served (events
     /// for them are reported as failed); poll streams work regardless.
+    ///
+    /// # Panics
+    ///
+    /// If [`TransmitterOptions::validate`] fails (e.g. `inactivity_timeout == Some(0)`).
     pub fn new(opts: TransmitterOptions, store: S, signer: SetSigner) -> Self {
+        if let Err(e) = opts.validate() {
+            panic!("invalid TransmitterOptions: {e}");
+        }
         Transmitter {
             opts,
             store,
@@ -540,7 +562,7 @@ impl<S: StreamStore> Transmitter<S> {
     pub async fn delete_stream(&self, ctx: &ReceiverContext, stream_id: &str) -> Result<(), ApiError> {
         self.owned(ctx, stream_id).await?;
         self.store.delete(stream_id).await?;
-        self.notify.lock().expect("notify map").remove(stream_id);
+        self.wake_deleted(stream_id);
         Ok(())
     }
 
@@ -584,8 +606,9 @@ impl<S: StreamStore> Transmitter<S> {
         self.store.update(rec.clone()).await?;
         match status {
             StreamState::Enabled => {
+                // SETs that were already kept stay kept if this push fails again.
                 for held in self.store.take_held(&id).await? {
-                    self.dispatch(&rec, held.jti, held.token).await;
+                    self.dispatch(&rec, held.jti, held.token, true).await;
                 }
             }
             StreamState::Disabled => {
@@ -598,7 +621,9 @@ impl<S: StreamStore> Transmitter<S> {
     }
 
     /// Transmitter-initiated status change (SSF 1.0 8.1.5): sends a stream-updated
-    /// event before pausing/disabling, or after re-enabling.
+    /// event before pausing/disabling an enabled stream, or after (re-)enabling. A paused
+    /// stream that is disabled gets no event (SSF 1.0 8.1.2.1: no events while paused).
+    /// The event is never retained if its push fails.
     pub async fn set_status(
         &self,
         stream_id: &str,
@@ -617,9 +642,14 @@ impl<S: StreamStore> Transmitter<S> {
             let rec = self.store.get(stream_id).await?.ok_or_else(ApiError::not_found)?;
             self.send_stream_event(&rec, &event, &mut report).await?;
         } else {
-            let mut active = rec.clone();
-            active.status = StreamState::Enabled;
-            self.send_stream_event(&active, &event, &mut report).await?;
+            // SSF 1.0 8.1.5 requires the event when going from "enabled" to "paused" or
+            // "disabled", sent before stopping. A stream that is already paused or disabled
+            // gets no event: 8.1.2.1 says the Transmitter MUST NOT transmit events over a
+            // paused or disabled stream (a paused -> disabled change is therefore silent;
+            // the receiver sees it via the status endpoint).
+            if rec.status == StreamState::Enabled {
+                self.send_stream_event(&rec, &event, &mut report).await?;
+            }
             self.apply_status(rec, status, reason).await?;
         }
         Ok(report)
@@ -639,7 +669,10 @@ impl<S: StreamStore> Transmitter<S> {
             .build();
         let jti = claims.jti.clone().unwrap_or_default();
         let token = self.signer.sign(&claims)?;
-        let outcome = self.dispatch(rec, jti.clone(), token).await;
+        // Never retained: a later status change supersedes this event, and replaying it
+        // after, e.g., the receiver re-enabled the stream would report a stale status
+        // (SSF 1.0 8.1.2.1 allows dropping held events that later ones make outdated).
+        let outcome = self.dispatch(rec, jti.clone(), token, false).await;
         outcome.record(&rec.config.stream_id, jti, report);
         Ok(())
     }
@@ -750,7 +783,9 @@ impl<S: StreamStore> Transmitter<S> {
         // Deliver concurrently (bounded) so one slow receiver does not delay the others.
         let results: Vec<(String, String, Dispatch)> = futures_util::stream::iter(jobs)
             .map(|(rec, jti, token)| async move {
-                let d = self.dispatch(&rec, jti.clone(), token).await;
+                let d = self
+                    .dispatch(&rec, jti.clone(), token, self.opts.retain_failed_pushes)
+                    .await;
                 (rec.config.stream_id, jti, d)
             })
             .buffer_unordered(self.opts.max_concurrent_pushes.max(1))
@@ -765,8 +800,10 @@ impl<S: StreamStore> Transmitter<S> {
     /// Retry SETs kept after failed pushes (see [`TransmitterOptions::retain_failed_pushes`])
     /// for every enabled push stream, oldest first. Per stream, the first SET that fails
     /// again with a retryable error stops the attempt and it and all later SETs stay kept
-    /// in order; SETs the receiver rejects are dropped (and recorded in
-    /// [`Self::delivery_errors`]). Call this periodically, e.g. from a `tokio::time::interval`.
+    /// in order (also when `retain_failed_pushes` has been turned off since); SETs the
+    /// receiver rejects are dropped (and recorded in [`Self::delivery_errors`]). SETs
+    /// published while older ones are kept are pushed directly, so after an outage the
+    /// receiver can get SETs out of order. Call this periodically, e.g. from a `tokio::time::interval`.
     pub async fn retry_retained(&self) -> Result<PublishReport, ApiError> {
         let mut report = PublishReport::default();
         let streams: Vec<StreamRecord> = self
@@ -804,8 +841,10 @@ impl<S: StreamStore> Transmitter<S> {
         let mut rest = held.into_iter();
         while let Some(set) = rest.next() {
             let jti = set.jti.clone();
-            let d = self.dispatch(rec, set.jti, set.token).await;
-            let stop = matches!(d, Dispatch::Failed(_, true));
+            // Already-kept SETs stay kept on a retryable failure, whatever
+            // `retain_failed_pushes` says now.
+            let d = self.dispatch(rec, set.jti, set.token, true).await;
+            let stop = matches!(&d, Dispatch::Failed(e, _) if e.is_retryable());
             out.push((id.clone(), jti, d));
             if stop {
                 // The receiver is still unreachable: keep the remaining SETs in order.
@@ -864,13 +903,21 @@ impl<S: StreamStore> Transmitter<S> {
                 }
                 InactivityAction::Delete => {
                     self.store.delete(&id).await?;
-                    self.notify.lock().expect("notify map").remove(&id);
+                    self.wake_deleted(&id);
                     report.deleted.push(id);
                 }
                 _ => {}
             }
         }
         Ok(report)
+    }
+
+    /// Forget a deleted stream's notifier and wake its pending long polls, which then
+    /// answer 404 instead of waiting for `long_poll_timeout`.
+    fn wake_deleted(&self, stream_id: &str) {
+        if let Some(n) = self.notify.lock().expect("notify map").remove(stream_id) {
+            n.notify_waiters();
+        }
     }
 
     fn notifier(&self, stream_id: &str) -> Arc<Notify> {
@@ -882,7 +929,9 @@ impl<S: StreamStore> Transmitter<S> {
             .clone()
     }
 
-    async fn dispatch(&self, rec: &StreamRecord, jti: String, token: String) -> Dispatch {
+    /// Deliver one SET according to the stream's status and delivery method. `retain`: keep
+    /// it in the held queue if a push fails with a retryable error.
+    async fn dispatch(&self, rec: &StreamRecord, jti: String, token: String, retain: bool) -> Dispatch {
         let id = &rec.config.stream_id;
         let queued = QueuedSet {
             jti,
@@ -928,9 +977,8 @@ impl<S: StreamStore> Transmitter<S> {
                         if let PushError::Rejected(r) = &e {
                             self.record_error(id, &queued.jti, r.clone());
                         }
-                        let retained = self.opts.retain_failed_pushes
-                            && e.is_retryable()
-                            && self.store.hold(id, queued).await.is_ok();
+                        let retained =
+                            retain && e.is_retryable() && self.store.hold(id, queued).await.is_ok();
                         Dispatch::Failed(e, retained)
                     }
                 }
@@ -993,6 +1041,10 @@ impl<S: StreamStore> Transmitter<S> {
             .await?;
         if sets.is_empty() && req.return_immediately != Some(true) {
             let _ = tokio::time::timeout(self.opts.long_poll_timeout, wait).await;
+            // The stream may have been deleted while we waited.
+            if self.store.get(stream_id).await?.is_none() {
+                return Err(ApiError::not_found());
+            }
             let t = now();
             (sets, more) = self
                 .store

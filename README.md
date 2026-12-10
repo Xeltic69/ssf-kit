@@ -217,8 +217,28 @@ Where the specs leave room, `ssf-kit` does the following:
     configuration, status read/update, add/remove subject, verification) and, for poll streams, a
     poll; listing all streams without a `stream_id` does not count, nor do transmitter-initiated
     status changes. The stream expires once `now - last_activity >= inactivity_timeout`.
+    `inactivity_timeout = Some(0)` is rejected (`TransmitterOptions::validate`, `Transmitter::new`
+    panics): it would expire every stream on the first check.
 12. **Retained failed pushes** are kept in the same per-stream queue as SETs held while paused, so
     pausing keeps them, re-enabling delivers them, and disabling drops them (as for held SETs).
+    `retain_failed_pushes` only decides whether a *new* failure is kept: SETs already kept stay kept
+    (and `retry_retained` still stops at the first renewed failure) after it is turned off.
+    Stream-updated (status) SETs are never retained: a later status change supersedes them, and
+    replaying an old "paused" after the receiver re-enabled the stream would report a stale status
+    (SSF 1.0 Section 8.1.2.1 lets a transmitter drop held events that later events make outdated).
+13. **Stream-updated events and paused streams:** SSF 1.0 Section 8.1.5 requires the event for a
+    change from "enabled" to "paused"/"disabled" (sent before stopping) and for a change to
+    "enabled" (sent after re-enabling); Section 8.1.1 says a transmitter that pauses or disables a
+    stream for inactivity MUST send it; Section 8.1.2.1 says the transmitter MUST NOT transmit
+    events over a paused stream. ssf-kit resolves this conflict by sending no event when a stream
+    that is already paused (e.g. by the receiver) is disabled, by `set_status` or by
+    `InactivityAction::Disable`; the receiver sees the new status via the status endpoint.
+14. **Delivery order:** SETs on one stream are delivered in order, except after a push outage: while
+    older SETs are kept for retry, new `publish` calls push directly to the recovered receiver, and
+    the kept SETs follow on the next `retry_retained` (or re-enable). SSF and RFC 8935 do not
+    require ordered delivery; receivers that care should order by `iat`/`txn`.
+15. **Deleted streams and long polls:** deleting a stream (receiver `DELETE` or
+    `InactivityAction::Delete`) wakes pending long polls on it, which answer 404.
 
 ## Limitations
 
@@ -230,7 +250,8 @@ Where the specs leave room, `ssf-kit` does the following:
 * `inactivity_timeout` and push retries are enforced only when the application calls
   `expire_inactive` / `retry_retained` (no built-in background task). Retained failed pushes are
   not capped per stream; a receiver that stays unreachable accumulates SETs until the stream is
-  disabled, deleted or expired.
+  disabled, deleted or expired. After an outage, retained SETs can arrive after newer ones
+  (assumption 14).
 * Authentication of management/poll requests is pluggable (`Authenticator`); only a static bearer-token
   implementation is included (no OAuth token introspection).
 * Push delivery runs inside `publish` (concurrently across streams, bounded by
